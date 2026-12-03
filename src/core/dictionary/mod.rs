@@ -1237,6 +1237,74 @@ impl Dictionary {
         }
     }
 
+    /// Noun + bare し (Verb-dominant since the サ変 する entries were added).
+    ///
+    /// The dictionary cannot tell a サ変名詞 (投稿+し = 投稿し) from a name or
+    /// place (田中+し = 田中氏, 千葉+し = 千葉市): IPADIC's Noun.verbal flag is
+    /// collapsed into Noun. Rather than pick one reading and leave the other
+    /// on a separate segment, fuse the pair into one bunsetsu whose
+    /// candidates interleave both readings per left noun — `<noun>し`,
+    /// `<noun>氏`, `<noun>市` — so し stays the default, 氏 / 市 are one
+    /// cycle away, and the LLM rerank sees all three in context.
+    fn merge_noun_shi(
+        left: &Segment,
+        right: &Segment,
+        cur: Option<PartOfSpeech>,
+        nxt: Option<PartOfSpeech>,
+    ) -> Option<Segment> {
+        const LEFT_TOP: usize = 3;
+        if right.reading != "し"
+            || cur != Some(PartOfSpeech::Noun)
+            || nxt != Some(PartOfSpeech::Verb)
+        {
+            return None;
+        }
+        let lefts: Vec<&DictionaryEntry> = left
+            .candidates
+            .iter()
+            .filter(|e| {
+                !matches!(
+                    e.pos,
+                    PartOfSpeech::Verb | PartOfSpeech::Adjective | PartOfSpeech::Auxiliary
+                )
+            })
+            .take(LEFT_TOP)
+            .collect();
+        let base = lefts.first()?.frequency;
+        let mut tails: Vec<&str> = vec!["し"];
+        for t in ["氏", "市"] {
+            if right.candidates.iter().any(|e| e.surface == t) {
+                tails.push(t);
+            }
+        }
+        let reading = format!("{}{}", left.reading, right.reading);
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut candidates: Vec<DictionaryEntry> = Vec::new();
+        for l in &lefts {
+            for t in &tails {
+                let surface = format!("{}{}", l.surface, t);
+                if !seen.insert(surface.clone()) {
+                    continue;
+                }
+                // Strictly decreasing synthetic freq preserves the
+                // interleaved order through the engine's score sort.
+                let rank = candidates.len() as u32;
+                candidates.push(DictionaryEntry {
+                    reading: reading.clone(),
+                    surface,
+                    pos: PartOfSpeech::Verb,
+                    frequency: base.saturating_sub(rank * 10).max(1),
+                });
+            }
+        }
+        Some(Segment {
+            reading,
+            start: left.start,
+            len: left.len + right.len,
+            candidates,
+        })
+    }
+
     fn merge_affix_compounds(&self, mut segs: Vec<Segment>) -> Vec<Segment> {
         let mut i = 0;
         while i + 1 < segs.len() {
@@ -1264,6 +1332,12 @@ impl Dictionary {
                 self,
             );
             let cur = Self::effective_left_merge_pos(&segs[i], raw_cur, nxt);
+            if let Some(merged) = Self::merge_noun_shi(&segs[i], &segs[i + 1], cur, nxt) {
+                segs.remove(i + 1);
+                segs[i] = merged;
+                i += 1;
+                continue;
+            }
             let is_noun_particle = matches!(
                 (cur, nxt),
                 (Some(PartOfSpeech::Noun), Some(PartOfSpeech::Particle))
@@ -3324,6 +3398,31 @@ mod tests {
         assert!(surfaces.contains(&"市") && surfaces.contains(&"氏"), "{surfaces:?}");
         // 公司 demotion must not disturb the everyday こうし readings.
         assert_eq!(top1_text(&dict, "こうし"), "行使");
+    }
+
+    #[test]
+    fn noun_shi_keeps_honorific_and_city_reachable() {
+        // CodeRabbit PR #17: making し Verb-dominant stopped Noun+Suffix
+        // fusion, so 田中+し / 千葉+し stayed split with 氏 / 市 only on a
+        // separate し segment. Noun + bare し is now one bunsetsu whose
+        // candidates interleave <noun>し / <noun>氏 / <noun>市.
+        let dict = Dictionary::new();
+        for &(reading, default, alts) in &[
+            ("たなかし", "田中し", &["田中氏", "田中市"][..]),
+            ("ちばし", "千葉し", &["千葉氏", "千葉市"][..]),
+            ("とうこうし", "投稿し", &["投稿氏", "投稿市"][..]),
+        ] {
+            let segs = dict.segment(reading);
+            assert_eq!(segs.len(), 1, "{reading} should be one bunsetsu: {segs:?}");
+            let surfaces: Vec<&str> =
+                segs[0].candidates.iter().map(|e| e.surface.as_str()).collect();
+            assert_eq!(surfaces.first(), Some(&default), "{reading}: {surfaces:?}");
+            assert_eq!(&surfaces[1..3], alts, "{reading}: {surfaces:?}");
+        }
+        // Inflected する forms are untouched: still noun + して, no 氏 variant.
+        let segs = dict.segment("とうこうして");
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[1].reading, "して");
     }
 
     #[test]
