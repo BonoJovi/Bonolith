@@ -228,7 +228,42 @@ const PRIORITY_OVERRIDES: &[(&str, &str, u32)] = &[
     // has to cycle to) stays intact through the Noun+Particle
     // compound-candidate limit.
     ("これ", "之", 2500),             // was 6273; archaic possessive form
+    // 公司 is the Chinese word for "company" — rare in Japanese input, yet
+    // IPADIC ranks it top for こうし (6037) above 行使 / 講師 / 格子. Together
+    // with the cheap Prefix→Noun bigram it made とうこうし parse as 当+公司
+    // and surface 塔公司 instead of 投稿+し.
+    ("こうし", "公司", 3000),         // was 6037
 ];
+
+/// Hiragana-only サ変 する conjugation pieces registered as Verb entries
+/// (see `load_symbol_entries`). `(reading, frequency)`.
+const SAHEN_SURU_ENTRIES: &[(&str, u32)] = &[
+    ("し", 6000),
+    ("して", 9000),
+    ("した", 9000),
+    ("したら", 9000),
+    ("しても", 9000),
+    ("してる", 8500),
+];
+
+/// Readings that, as a Verb directly after a Noun, are the サ変 する
+/// continuation of a サ変名詞 (投稿+し, 確認+して, 勉強+します).
+fn is_sahen_suru_reading(reading: &str) -> bool {
+    SAHEN_SURU_ENTRIES.iter().any(|&(r, _)| r == reading)
+        || matches!(
+            reading,
+            "する" | "します" | "しました" | "しません" | "しましょう"
+                | "している" | "しています" | "していた" | "していない"
+        )
+}
+
+/// Connection cost for Noun → サ変 する piece. IPADIC's generic Noun→Verb
+/// bigram (5.351) treats 投稿+し like an arbitrary noun followed by an
+/// arbitrary verb, which let 2+2 splits such as とう+こうし (塔公司) or
+/// とう+こうした outbid とうこう+し / とうこう+した. サ変名詞+する is the
+/// single most common Noun→Verb pattern, so score it as a bound attachment
+/// (2.5, the same value the table uses for Noun→Suffix).
+const NOUN_TO_SAHEN_SURU_CONN: f64 = 2.5;
 
 pub struct Dictionary {
     entries: Vec<DictionaryEntry>,
@@ -569,6 +604,7 @@ impl Dictionary {
             len: usize,
             best_freq_by_pos: [u32; PC],
             boost: f64,
+            sahen_suru: bool,
         }
 
         for i in 0..n {
@@ -597,18 +633,19 @@ impl Dictionary {
                         }
                     }
 
+                    let reading = &input[byte_offsets[i]..byte_offsets[i + len]];
                     let boost = if len < max_prefix_len {
                         0.0
                     } else {
-                        let reading = &input[byte_offsets[i]..byte_offsets[i + len]];
                         let entries: Vec<&DictionaryEntry> = indices
                             .iter()
                             .map(|&idx| &self.entries[idx])
                             .collect();
                         boost_fn(reading, &entries)
                     };
+                    let sahen_suru = is_sahen_suru_reading(reading);
 
-                    PrefixInfo { len, best_freq_by_pos, boost }
+                    PrefixInfo { len, best_freq_by_pos, boost, sahen_suru }
                 })
                 .collect();
 
@@ -626,7 +663,14 @@ impl Dictionary {
                             continue;
                         }
                         let cur_pos = POS_BY_IDX[cur_p];
-                        let conn = connection_cost(prev_pos, cur_pos);
+                        let conn = if info.sahen_suru
+                            && cur_pos == PartOfSpeech::Verb
+                            && prev_pos == Some(PartOfSpeech::Noun)
+                        {
+                            NOUN_TO_SAHEN_SURU_CONN
+                        } else {
+                            connection_cost(prev_pos, cur_pos)
+                        };
                         let cost = segment_cost(info.len, best_freq) + conn - info.boost;
                         let total = prev_cost + cost;
                         if total < best_cost[i + info.len][cur_p] {
@@ -1193,6 +1237,74 @@ impl Dictionary {
         }
     }
 
+    /// Noun + bare し (Verb-dominant since the サ変 する entries were added).
+    ///
+    /// The dictionary cannot tell a サ変名詞 (投稿+し = 投稿し) from a name or
+    /// place (田中+し = 田中氏, 千葉+し = 千葉市): IPADIC's Noun.verbal flag is
+    /// collapsed into Noun. Rather than pick one reading and leave the other
+    /// on a separate segment, fuse the pair into one bunsetsu whose
+    /// candidates interleave both readings per left noun — `<noun>し`,
+    /// `<noun>氏`, `<noun>市` — so し stays the default, 氏 / 市 are one
+    /// cycle away, and the LLM rerank sees all three in context.
+    fn merge_noun_shi(
+        left: &Segment,
+        right: &Segment,
+        cur: Option<PartOfSpeech>,
+        nxt: Option<PartOfSpeech>,
+    ) -> Option<Segment> {
+        const LEFT_TOP: usize = 3;
+        if right.reading != "し"
+            || cur != Some(PartOfSpeech::Noun)
+            || nxt != Some(PartOfSpeech::Verb)
+        {
+            return None;
+        }
+        let lefts: Vec<&DictionaryEntry> = left
+            .candidates
+            .iter()
+            .filter(|e| {
+                !matches!(
+                    e.pos,
+                    PartOfSpeech::Verb | PartOfSpeech::Adjective | PartOfSpeech::Auxiliary
+                )
+            })
+            .take(LEFT_TOP)
+            .collect();
+        let base = lefts.first()?.frequency;
+        let mut tails: Vec<&str> = vec!["し"];
+        for t in ["氏", "市"] {
+            if right.candidates.iter().any(|e| e.surface == t) {
+                tails.push(t);
+            }
+        }
+        let reading = format!("{}{}", left.reading, right.reading);
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut candidates: Vec<DictionaryEntry> = Vec::new();
+        for l in &lefts {
+            for t in &tails {
+                let surface = format!("{}{}", l.surface, t);
+                if !seen.insert(surface.clone()) {
+                    continue;
+                }
+                // Strictly decreasing synthetic freq preserves the
+                // interleaved order through the engine's score sort.
+                let rank = candidates.len() as u32;
+                candidates.push(DictionaryEntry {
+                    reading: reading.clone(),
+                    surface,
+                    pos: PartOfSpeech::Verb,
+                    frequency: base.saturating_sub(rank * 10).max(1),
+                });
+            }
+        }
+        Some(Segment {
+            reading,
+            start: left.start,
+            len: left.len + right.len,
+            candidates,
+        })
+    }
+
     fn merge_affix_compounds(&self, mut segs: Vec<Segment>) -> Vec<Segment> {
         let mut i = 0;
         while i + 1 < segs.len() {
@@ -1220,6 +1332,12 @@ impl Dictionary {
                 self,
             );
             let cur = Self::effective_left_merge_pos(&segs[i], raw_cur, nxt);
+            if let Some(merged) = Self::merge_noun_shi(&segs[i], &segs[i + 1], cur, nxt) {
+                segs.remove(i + 1);
+                segs[i] = merged;
+                i += 1;
+                continue;
+            }
             let is_noun_particle = matches!(
                 (cur, nxt),
                 (Some(PartOfSpeech::Noun), Some(PartOfSpeech::Particle))
@@ -1359,7 +1477,51 @@ impl Dictionary {
                             }
                             cands.iter().take(5).collect()
                         }
-                        let l_tops = take_top(&left.candidates, l_role);
+                        // Noun+Particle / Verb+Aux: the left side's role is
+                        // fixed by the merge rule, so drop homographs of the
+                        // opposite class before the Cartesian product.
+                        // Otherwise これ's imperative Verbs (凝れ / 梱れ) ship
+                        // 凝れに for これに, and して's Noun 仕手 ships
+                        // 仕手ください for してください.
+                        let is_verb_aux = matches!(
+                            (cur, nxt),
+                            (Some(PartOfSpeech::Verb), Some(PartOfSpeech::Auxiliary))
+                        );
+                        let left_filtered: Vec<DictionaryEntry> = if is_noun_particle {
+                            left.candidates
+                                .iter()
+                                .filter(|e| {
+                                    !matches!(
+                                        e.pos,
+                                        PartOfSpeech::Verb
+                                            | PartOfSpeech::Adjective
+                                            | PartOfSpeech::Auxiliary
+                                    )
+                                })
+                                .cloned()
+                                .collect()
+                        } else if is_verb_aux {
+                            left.candidates
+                                .iter()
+                                .filter(|e| {
+                                    matches!(
+                                        e.pos,
+                                        PartOfSpeech::Verb
+                                            | PartOfSpeech::Adjective
+                                            | PartOfSpeech::Auxiliary
+                                    )
+                                })
+                                .cloned()
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let left_pool: &[DictionaryEntry] = if left_filtered.is_empty() {
+                            &left.candidates
+                        } else {
+                            &left_filtered
+                        };
+                        let l_tops = take_top(left_pool, l_role);
                         let r_tops = take_top(&right.candidates, r_role);
                         let mr = merged_reading.clone();
                         let mut cands: Vec<DictionaryEntry> = l_tops
@@ -1951,6 +2113,24 @@ impl Dictionary {
             });
         }
 
+        // サ変 する conjugation pieces that follow a サ変名詞 (投稿し / 確認して /
+        // 実行した). IPADIC ships no Verb entry for bare し at all (only 市
+        // Noun 5002 / 氏 Suffix 4646), and して / した sit at Verb 3846 under
+        // 仕手 4378 / 舌 4274. So とうこうし became とう+こうし → 塔公司,
+        // かくにんし fused as Noun+Suffix → 確認氏, and とうこうして lost to
+        // とう+こうして (Conjunction) → 塔こうして. A Verb-dominant し also
+        // keeps merge_affix_compounds from reclassing it as the 氏 Suffix
+        // (Verb dominants are bunsetsu heads), while 市 / 氏 stay reachable
+        // as runner-up candidates. Same approach as the します family override.
+        for &(reading, freq) in SAHEN_SURU_ENTRIES {
+            self.add_entry(DictionaryEntry {
+                reading: reading.to_string(),
+                surface: reading.to_string(),
+                pos: PartOfSpeech::Verb,
+                frequency: freq,
+            });
+        }
+
         // Godan さ-row verb past/te forms. IPADIC tags 話し / 出し / 探し only
         // under 連用形, and the standard compound generator emits た/て from
         // 連用形 for ichidan verbs only (five-dan さ has an identical stem but
@@ -2032,6 +2212,8 @@ impl Dictionary {
         // High frequency keeps them competitive against adjacent single-particle splits.
         let compound_particles: &[(&str, &str)] = &[
             ("には", "には"),
+            // 格助詞 にして (これにして / 二十歳にして). Missing from IPADIC, so
+            // lone にして segmented as にし(二死 7345)+て and surfaced 二死て.
             ("へは", "へは"),
             ("にも", "にも"),
             ("でも", "でも"),
@@ -2046,6 +2228,17 @@ impl Dictionary {
                 frequency: 9200,
             });
         }
+
+        // 格助詞 にして (これにして / 二十歳にして). Missing from IPADIC, so a
+        // lone にして segmented as にし(二死 7345)+て and surfaced 二死て.
+        // Kept at 5000 — enough to beat にし+て standalone, but below the
+        // 9000 compound particles so なに+して (何して) is not split as な+にして.
+        self.add_entry(DictionaryEntry {
+            reading: "にして".to_string(),
+            surface: "にして".to_string(),
+            pos: PartOfSpeech::Particle,
+            frequency: 5000,
+        });
 
         // Compound nouns (慣用複合名詞) absent from IPADIC as single entries.
         let compound_nouns: &[(&str, &str)] = &[
@@ -3164,6 +3357,96 @@ mod tests {
         let segs = dict.segment("だし");
         let top = segs[0].candidates.first().map(|e| e.surface.as_str());
         assert_ne!(top, Some("だし"), "だし alone must not top as hiragana");
+    }
+
+    /// Top-1 surfaces of every segment, concatenated.
+    fn top1_text(dict: &Dictionary, reading: &str) -> String {
+        dict.segment(reading)
+            .iter()
+            .map(|s| {
+                s.candidates
+                    .first()
+                    .map_or(s.reading.clone(), |e| e.surface.clone())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sahen_noun_plus_suru_pieces() {
+        // Regression (user report): サ変名詞 + し / して / した converted as
+        // 塔公司 / 塔こうして / 確認氏. IPADIC has no Verb し at all and
+        // buries して / した under 仕手 / 舌, so the DP preferred 2+2 noun
+        // splits or fused し as the 氏 Suffix.
+        let dict = Dictionary::new();
+        for &(reading, want) in &[
+            ("とうこうし", "投稿し"),
+            ("とうこうした", "投稿した"),
+            ("とうこうして", "投稿して"),
+            ("とうこうしたら", "投稿したら"),
+            ("かくにんし", "確認し"),
+            ("じっこうし", "実行し"),
+            ("ていしゅつし", "提出し"),
+            ("さくじょし", "削除し"),
+            ("べんきょうしてる", "勉強してる"),
+        ] {
+            assert_eq!(top1_text(&dict, reading), want, "{reading}");
+        }
+        // Lone し defaults to hiragana; 市 / 氏 stay reachable.
+        let segs = dict.segment("し");
+        let surfaces: Vec<&str> = segs[0].candidates.iter().map(|e| e.surface.as_str()).collect();
+        assert_eq!(surfaces.first(), Some(&"し"));
+        assert!(surfaces.contains(&"市") && surfaces.contains(&"氏"), "{surfaces:?}");
+        // 公司 demotion must not disturb the everyday こうし readings.
+        assert_eq!(top1_text(&dict, "こうし"), "行使");
+    }
+
+    #[test]
+    fn noun_shi_keeps_honorific_and_city_reachable() {
+        // CodeRabbit PR #17: making し Verb-dominant stopped Noun+Suffix
+        // fusion, so 田中+し / 千葉+し stayed split with 氏 / 市 only on a
+        // separate し segment. Noun + bare し is now one bunsetsu whose
+        // candidates interleave <noun>し / <noun>氏 / <noun>市.
+        let dict = Dictionary::new();
+        for &(reading, default, alts) in &[
+            ("たなかし", "田中し", &["田中氏", "田中市"][..]),
+            ("ちばし", "千葉し", &["千葉氏", "千葉市"][..]),
+            ("とうこうし", "投稿し", &["投稿氏", "投稿市"][..]),
+        ] {
+            let segs = dict.segment(reading);
+            assert_eq!(segs.len(), 1, "{reading} should be one bunsetsu: {segs:?}");
+            let surfaces: Vec<&str> =
+                segs[0].candidates.iter().map(|e| e.surface.as_str()).collect();
+            assert_eq!(surfaces.first(), Some(&default), "{reading}: {surfaces:?}");
+            assert_eq!(&surfaces[1..3], alts, "{reading}: {surfaces:?}");
+        }
+        // Inflected する forms are untouched: still noun + して, no 氏 variant.
+        let segs = dict.segment("とうこうして");
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[1].reading, "して");
+    }
+
+    #[test]
+    fn nishite_is_particle_not_nishi_plus_te() {
+        // Regression (user report): にして → 二死て (にし Noun + て), and
+        // これにして surfaced 凝れにして (これ's imperative-Verb homograph
+        // 凝れ leaking into the Noun+Particle Cartesian product).
+        let dict = Dictionary::new();
+        assert_eq!(top1_text(&dict, "にして"), "にして");
+        assert_eq!(top1_text(&dict, "これにして"), "これにして");
+        for reading in ["これにして", "これにする", "これにしてください"] {
+            for seg in dict.segment(reading) {
+                for c in &seg.candidates {
+                    assert!(
+                        !c.surface.contains("凝れ") && !c.surface.contains("梱れ"),
+                        "{reading}: verb homograph leaked into {:?}",
+                        c.surface
+                    );
+                }
+            }
+        }
+        // The lower-freq にして particle must not split なに+して as な+にして.
+        let segs: Vec<String> = dict.segment("なにして").into_iter().map(|s| s.reading).collect();
+        assert_eq!(segs, vec!["なに", "して"]);
     }
 
     #[test]
