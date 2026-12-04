@@ -463,11 +463,14 @@ void BonolithEngine::runWordRegister() {
     // Custom GTK dialog that re-activates Fcitx5 on every entry focus-in,
     // so 単語 stays 日本語ON even after Tab. Output: "<reading>|<surface>".
     // GDK_BACKEND=x11 forces XWayland on Wayland sessions so the D-Bus
-    // activate can reach fcitx5-remote.
+    // activate can reach fcitx5-remote. GTK_IM_MODULE=fcitx is required
+    // alongside it: desktops that don't export GTK_IM_MODULE (e.g. COSMIC
+    // on Pop!_OS 26.04) leave GTK3-on-X11 to pick im-xim by locale, which
+    // with no XMODIFIERS connects to nothing — the dialog then has no IME.
     std::string result = runProcessCaptureStdout(
         "/usr/bin/python3",
         {"/usr/share/bonolith/scripts/bonolith_word_register.py", "fcitx5"},
-        {"GDK_BACKEND=x11"});
+        {"GDK_BACKEND=x11", "GTK_IM_MODULE=fcitx"});
     if (result.empty()) return;
 
     auto sep = result.find('|');
@@ -601,14 +604,15 @@ void BonolithEngine::runManageDict() {
     } else if (action == "編集") {
         // Reuse the GTK register dialog in edit mode (prefilled).
         // GDK_BACKEND=x11 forces XWayland on Wayland so the D-Bus
-        // activate reaches fcitx5-remote.
+        // activate reaches fcitx5-remote; GTK_IM_MODULE=fcitx pins the IM
+        // module (see runWordRegister).
         std::string result = runProcessCaptureStdout(
             "/usr/bin/python3",
             {"/usr/share/bonolith/scripts/bonolith_word_register.py",
              "fcitx5", "--mode", "edit",
              "--reading", selReading,
              "--surface", selSurface},
-            {"GDK_BACKEND=x11"});
+            {"GDK_BACKEND=x11", "GTK_IM_MODULE=fcitx"});
         if (result.empty()) return;
 
         auto sep = result.find('|');
