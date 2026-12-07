@@ -23,6 +23,13 @@ use crate::core::{
     user_scorer::UserScorer,
 };
 
+/// Candidate-ordering bonus (on the `effective_score_with` scale, where
+/// freq/10000 ≈ 0.3–0.9 and user learning is ×2.0) for entries whose POS
+/// matches the one the segmentation DP chose for the span. Large enough to
+/// beat a ~2000-point raw-frequency gap, small enough that any learned
+/// preference wins.
+const DP_POS_BONUS: f64 = 0.2;
+
 /// Frontend-agnostic key dispatcher shared by the Fcitx5 FFI and IBus
 /// engine. See the module docs for the KeyEvent → KeyOutcome contract.
 pub mod dispatch;
@@ -1191,10 +1198,19 @@ impl ConversionEngine {
             .iter()
             .map(|seg| {
                 let mut entries: Vec<&DictionaryEntry> = seg.candidates.iter().collect();
+                // `Dictionary::segment` puts the best candidate of the POS the
+                // DP chose for this span first (its connection costs picked
+                // it — e.g. 補足 Noun over 細く Adjective before 説明). Keep a
+                // small bonus for that POS so the raw-frequency re-sort
+                // below doesn't undo the decision; user learning (×2.0)
+                // still outweighs it.
+                let dp_pos = seg.candidates.first().map(|e| e.pos);
+                let score = |e: &DictionaryEntry| {
+                    let base = Self::effective_score_with(&user_scorer, &seg.reading, e);
+                    if Some(e.pos) == dp_pos { base + DP_POS_BONUS } else { base }
+                };
                 entries.sort_by(|a, b| {
-                    let score_a = Self::effective_score_with(&user_scorer, &seg.reading, a);
-                    let score_b = Self::effective_score_with(&user_scorer, &seg.reading, b);
-                    score_b.partial_cmp(&score_a).unwrap_or(std::cmp::Ordering::Equal)
+                    score(b).partial_cmp(&score(a)).unwrap_or(std::cmp::Ordering::Equal)
                 });
                 // Dedupe entries by surface — the same kanji surface can
                 // reach us multiple times when IPADIC ships POS variants

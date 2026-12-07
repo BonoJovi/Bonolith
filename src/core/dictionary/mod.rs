@@ -233,6 +233,16 @@ const PRIORITY_OVERRIDES: &[(&str, &str, u32)] = &[
     // with the cheap Prefix→Noun bigram it made とうこうし parse as 当+公司
     // and surface 塔公司 instead of 投稿+し.
     ("こうし", "公司", 3000),         // was 6037
+    // 助動詞 よう (ようだ / ような / ように / ようです) is written in
+    // hiragana in modern Japanese, but IPADIC ranks the Noun 様 (4950) over
+    // hiragana よう (3789), so ようなきがします came out as 様な気がします.
+    ("よう", "よう", 5000),           // was 3789 (Adverb) / 2787 (Interjection)
+    // ほそく: 捕そく/捕捉/歩測/補足 all tie at 4588 and the mixed-script
+    // 捕そく came first. 補足 is the everyday word (補足説明).
+    ("ほそく", "補足", 4600),
+    // あつい: 篤い (5304) sat above 暑い (5302). Also lifts the generated
+    // 暑く/暑さ via load_i_adjective_renyou_forms.
+    ("あつい", "暑い", 5400),
 ];
 
 /// Hiragana-only サ変 する conjugation pieces registered as Verb entries
@@ -264,6 +274,17 @@ fn is_sahen_suru_reading(reading: &str) -> bool {
 /// single most common Noun→Verb pattern, so score it as a bound attachment
 /// (2.5, the same value the table uses for Noun→Suffix).
 const NOUN_TO_SAHEN_SURU_CONN: f64 = 2.5;
+
+/// Connection cost for an い-adjective 連用形 (~く) followed by a Noun.
+///
+/// The Adj→Noun matrix cell is overridden to a cheap 2.0 for 連体形
+/// (細い説明 / 強い風), but the DP's POS slot can't tell 細い from 細く.
+/// A 連用形 modifies a predicate, never a noun, so 細く+説明 is a 係り受け
+/// violation — without this, ほそくせつめい parses as 細く+説明 instead of
+/// 補足+説明 once 細く is in the dictionary. Kept below the hard-unknown
+/// range so adverbial 早く+家に帰る style sentences still parse when no
+/// competing reading exists.
+const ADJ_RENYOU_TO_NOUN_CONN: f64 = 7.0;
 
 pub struct Dictionary {
     entries: Vec<DictionaryEntry>,
@@ -655,6 +676,9 @@ impl Dictionary {
                     continue;
                 }
                 let prev_pos = if is_bos { None } else { Some(POS_BY_IDX[prev_p]) };
+                // An Adjective segment ending in く is the 連用形 (鈍く / 細く).
+                let prev_is_adj_renyou =
+                    prev_pos == Some(PartOfSpeech::Adjective) && chars[i - 1] == 'く';
 
                 for info in &prefix_infos {
                     for cur_p in 0..PC {
@@ -668,6 +692,8 @@ impl Dictionary {
                             && prev_pos == Some(PartOfSpeech::Noun)
                         {
                             NOUN_TO_SAHEN_SURU_CONN
+                        } else if prev_is_adj_renyou && cur_pos == PartOfSpeech::Noun {
+                            ADJ_RENYOU_TO_NOUN_CONN
                         } else {
                             connection_cost(prev_pos, cur_pos)
                         };
@@ -707,11 +733,11 @@ impl Dictionary {
         let mut cur_p = final_p;
         while cur_idx > 0 {
             if let Some((start, prev_p)) = back[cur_idx][cur_p] {
-                boundaries.push((start, cur_idx));
+                boundaries.push((start, cur_idx, Some(POS_BY_IDX[cur_p])));
                 cur_idx = start;
                 cur_p = prev_p;
             } else {
-                boundaries.push((cur_idx - 1, cur_idx));
+                boundaries.push((cur_idx - 1, cur_idx, None));
                 cur_idx -= 1;
             }
         }
@@ -720,13 +746,27 @@ impl Dictionary {
         // Build segments
         let segments: Vec<Segment> = boundaries
             .into_iter()
-            .map(|(start, end)| {
+            .map(|(start, end, dp_pos)| {
                 let reading: String = chars[start..end].iter().collect();
-                let candidates: Vec<DictionaryEntry> = self
+                let mut candidates: Vec<DictionaryEntry> = self
                     .lookup(&reading)
                     .into_iter()
                     .cloned()
                     .collect();
+                // The DP chose this span *as* a specific POS (its connection
+                // costs decided it); surface that POS's best candidate first
+                // instead of the reading's raw-frequency leader. E.g.
+                // ほそく+せつめい is won by the Noun slot (補足) because 細く
+                // (連用形) cannot modify a noun, but 細く has the higher
+                // frequency and would otherwise still display on top.
+                if let Some(pos) = dp_pos {
+                    if let Some(k) = candidates.iter().position(|c| c.pos == pos) {
+                        if k > 0 {
+                            let top = candidates.remove(k);
+                            candidates.insert(0, top);
+                        }
+                    }
+                }
                 Segment {
                     reading,
                     start,
@@ -1904,6 +1944,69 @@ impl Dictionary {
         }
         self.load_symbol_entries();
         self.load_emoji_entries();
+        // After the supplements so hand-tuned entries (つよく 7500, …) win the
+        // has_entry check and are not duplicated at the lower base freq.
+        self.load_i_adjective_renyou_forms();
+    }
+
+    /// Synthesize the 連用形 family (~く / ~くて / ~くない / 名詞形 ~さ) for
+    /// every kanji い-adjective in the built-in dictionary.
+    ///
+    /// IPADIC (as filtered by `generate_dict`) ships the base form (鈍い) and
+    /// the ~かった family, but no ~く forms. Without a whole-form entry the DP
+    /// shreds the reading into nonsense (にぶく → に+ぶ+く, まずく → ま+ずく,
+    /// かたく → 家宅) and the adjective never surfaces. Each generated form
+    /// inherits its base form's frequency so it ranks against homographs on
+    /// the same footing as the base adjective does; existing hand-tuned
+    /// entries (e.g. つよく 7500) are left untouched.
+    ///
+    /// Stems shorter than 2 kana are skipped: よい → よく / いい → いく would
+    /// collide with the hugely frequent adverb よく and the verb 行く.
+    fn load_i_adjective_renyou_forms(&mut self) {
+        const FORMS: &[&str] = &["く", "くて", "くない", "さ"];
+        // Collect first: add_entry needs &mut self.
+        let mut generated: Vec<(String, String, u32)> = Vec::new();
+        for &(reading, surface, pos, _) in builtin_dict::BUILTIN_ENTRIES {
+            if pos != PartOfSpeech::Adjective || !surface_contains_kanji(surface) {
+                continue;
+            }
+            // Loaded frequency, so PRIORITY_OVERRIDES on the base form carry over.
+            let Some(freq) = self
+                .lookup(reading)
+                .iter()
+                .filter(|e| e.surface == surface && e.pos == PartOfSpeech::Adjective)
+                .map(|e| e.frequency)
+                .max()
+            else {
+                continue;
+            };
+            let (Some(read_stem), Some(surf_stem)) =
+                (reading.strip_suffix('い'), surface.strip_suffix('い'))
+            else {
+                continue;
+            };
+            if read_stem.chars().count() < 2 || surf_stem.is_empty() {
+                continue;
+            }
+            for form in FORMS {
+                let r = format!("{read_stem}{form}");
+                let s = format!("{surf_stem}{form}");
+                if !self.has_entry(&r, &s) {
+                    generated.push((r, s, freq));
+                }
+            }
+        }
+        for (reading, surface, frequency) in generated {
+            if self.has_entry(&reading, &surface) {
+                continue;
+            }
+            self.add_entry(DictionaryEntry {
+                reading,
+                surface,
+                pos: PartOfSpeech::Adjective,
+                frequency,
+            });
+        }
     }
 
     /// Load emoji entries from the embedded TSV data.
@@ -2329,6 +2432,10 @@ impl Dictionary {
             ("さいげんせい", "再現性",       7500), // IPADIC lacks the compound; 再+厳正 narrowly beat 再現+性
             ("ざんりょう",   "残量",         7500),
             ("きに",         "気に",         7500),
+            // 気がする / 気がつく — without this the only whole きが entries are
+            // rare 帰臥/起臥 (4424), so ようなきがします → ような帰臥します
+            // (or よう+鳴き+がします) and 気+が never wins the DP.
+            ("きが",         "気が",         7500),
             ("きょうどう",   "協働",         7500), // collaborative; IPADIC has 協同/共同 but not 協働
             ("とくのう",     "特濃",         7500), // e.g. 明治 特濃
             ("いしがま",     "石窯",         7500),
@@ -3369,6 +3476,52 @@ mod tests {
                     .map_or(s.reading.clone(), |e| e.surface.clone())
             })
             .collect()
+    }
+
+    /// Every kanji い-adjective gets a generated 連用形 family, not only the
+    /// hand-listed ones: にぶく used to shred into に+ぶ+く because IPADIC
+    /// ships 鈍い/鈍かった but no 鈍く.
+    #[test]
+    fn generated_i_adjective_renyou_forms() {
+        let dict = Dictionary::new();
+        for (reading, want) in [
+            ("にぶく", "鈍く"),
+            ("にぶくなる", "鈍くなる"),
+            ("にぶくて", "鈍くて"),
+            ("にぶさ", "鈍さ"),
+            ("まずく", "不味く"),
+            ("ぬるくない", "温くない"),
+        ] {
+            assert_eq!(top1_text(&dict, reading), want, "{reading}");
+        }
+        // Hand-tuned entries are not duplicated by the generator.
+        let tsuyoku = dict.lookup("つよく");
+        assert_eq!(tsuyoku.iter().filter(|e| e.surface == "強く").count(), 1);
+        // 1-kana stems are skipped (よく adverb / 行く must not be shadowed).
+        assert!(!dict.has_entry("よく", "良く") || dict.lookup("よく")[0].surface == "よく");
+        assert_eq!(dict.lookup("いく")[0].surface, "行く");
+    }
+
+    /// 気がする: the only whole きが entries used to be rare 帰臥/起臥, so
+    /// ようなきがします became ような帰臥します / よう鳴きがします.
+    #[test]
+    fn ki_ga_suru_idiom() {
+        let dict = Dictionary::new();
+        // ような vs 様な is settled at the engine layer (surface adjustment);
+        // here only the 気が part matters.
+        let t = top1_text(&dict, "ようなきがします");
+        assert!(t.ends_with("な気がします"), "{t}");
+        assert_eq!(top1_text(&dict, "そんなきがする"), "そんな気がする");
+    }
+
+    /// A 連用形 (細く) cannot modify a noun, so ほそく before a noun must be
+    /// read as 補足 even though 細く has the higher frequency.
+    #[test]
+    fn adj_renyou_does_not_modify_noun() {
+        let dict = Dictionary::new();
+        assert_eq!(top1_text(&dict, "ほそくせつめい"), "補足説明");
+        assert_eq!(top1_text(&dict, "ほそく"), "細く");
+        assert_eq!(top1_text(&dict, "にぶくなった"), "鈍くなった");
     }
 
     #[test]
