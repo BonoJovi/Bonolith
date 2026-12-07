@@ -285,6 +285,12 @@ const PRIORITY_OVERRIDES: &[(&str, &str, u32)] = &[
     ("かきます", "書きます", 4000),   // was 3868, below 欠きます 3944
 ];
 
+/// Readings whose kana PRIORITY_OVERRIDES target a function word (助動詞 よう /
+/// ない). IPADIC also lists a Verb with the same kana (よう = 酔う, なけれ =
+/// 泣けれ…); the override must skip those or they become cheap verb 連体形
+/// heads (よう+鳴き for ようなきがします).
+const FUNCTION_WORD_OVERRIDE_READINGS: &[&str] = &["よう", "ない", "なけれ", "なかった"];
+
 /// Hiragana-only サ変 する conjugation pieces registered as Verb entries
 /// (see `load_symbol_entries`). `(reading, frequency)`.
 const SAHEN_SURU_ENTRIES: &[(&str, u32)] = &[
@@ -339,6 +345,13 @@ const NO_TO_NOUN_CONN: f64 = 2.0;
 /// noun, but the matrix's Pref→Adj/Aux cells (4.1 / 5.6) were cheap enough
 /// that み+なけれ+ば parsed as 未+なければ instead of 見+なければ.
 const PREFIX_TO_NON_NOUN_CONN: f64 = 8.0;
+
+/// Connection cost for a Verb in 連体形 (dictionary form / past: なる・行く・
+/// 食べた) followed by a Noun. The matrix's Verb→Noun cell (6.985) reflects
+/// 連用形 and made 連体修飾 — one of the commonest patterns, なること /
+/// 行くこと / 食べた人 — lose to noun compounds: になることを came out
+/// に+鳴子+と+を, いくことを came out イク子と+を.
+const VERB_RENTAI_TO_NOUN_CONN: f64 = 2.5;
 
 pub struct Dictionary {
     entries: Vec<DictionaryEntry>,
@@ -736,6 +749,11 @@ impl Dictionary {
                 // A Particle segment ending in の is 連体化 の (or ending in it).
                 let prev_is_no =
                     prev_pos == Some(PartOfSpeech::Particle) && chars[i - 1] == 'の';
+                // A Verb segment ending in a う段 kana (base form) or た/だ
+                // (past) is in 連体形 position and can modify a noun.
+                let prev_is_verb_rentai = prev_pos == Some(PartOfSpeech::Verb)
+                    && (VERB_BASE_KANA.contains(&chars[i - 1])
+                        || matches!(chars[i - 1], 'た' | 'だ'));
 
                 for info in &prefix_infos {
                     for cur_p in 0..PC {
@@ -753,6 +771,8 @@ impl Dictionary {
                             ADJ_RENYOU_TO_NOUN_CONN
                         } else if prev_is_no && cur_pos == PartOfSpeech::Noun {
                             NO_TO_NOUN_CONN
+                        } else if prev_is_verb_rentai && cur_pos == PartOfSpeech::Noun {
+                            VERB_RENTAI_TO_NOUN_CONN
                         } else if prev_pos == Some(PartOfSpeech::Prefix)
                             && !matches!(
                                 cur_pos,
@@ -1974,10 +1994,20 @@ impl Dictionary {
         }
 
         for &(reading, surface, pos, frequency) in builtin_dict::BUILTIN_ENTRIES {
-            let mut frequency = overrides
-                .get(&(reading, surface))
-                .copied()
-                .unwrap_or(frequency);
+            // Overrides on these function-word readings (よう / ない / なけれ …)
+            // must not also lift the stray Verb entry
+            // with the same kana (よう = 酔う), which would then win verb
+            // 連体形 parses like よう+鳴き for ようなきがします.
+            let skip_override = pos == PartOfSpeech::Verb
+                && FUNCTION_WORD_OVERRIDE_READINGS.contains(&reading);
+            let mut frequency = if skip_override {
+                frequency
+            } else {
+                overrides
+                    .get(&(reading, surface))
+                    .copied()
+                    .unwrap_or(frequency)
+            };
 
             if matches!(pos, PartOfSpeech::Verb | PartOfSpeech::Adjective) {
                 // Family-based elevation: propagate the base override's freq
@@ -2607,6 +2637,10 @@ impl Dictionary {
             // rare 帰臥/起臥 (4424), so ようなきがします → ような帰臥します
             // (or よう+鳴き+がします) and 気+が never wins the DP.
             ("きが",         "気が",         7500),
+            // 形式名詞 こと (〜すること / 〜なること) is written in hiragana;
+            // IPADIC has no hiragana entry, so 事 (override 4700) topped it.
+            // Kept just above 事 so 事 stays the second candidate.
+            ("こと",         "こと",         4800),
             ("きょうどう",   "協働",         7500), // collaborative; IPADIC has 協同/共同 but not 協働
             ("とくのう",     "特濃",         7500), // e.g. 明治 特濃
             ("いしがま",     "石窯",         7500),
@@ -3391,7 +3425,6 @@ mod tests {
             ("りょうり", "料理"), // beats 良吏
             ("かぎ", "鍵"),   // beats 鈎
             ("ひと", "人"),   // beats 匪徒/費途
-            ("こと", "事"),   // beats 古都/糊塗/殊/琴
             ("じしょ", "辞書"), // beats 字書/自署/地所
             ("しよう", "使用"), // beats 至要 (archaic literary compound)
             // verbs
@@ -3411,6 +3444,9 @@ mod tests {
                 results.iter().take(3).map(|e| &e.surface).collect::<Vec<_>>(),
             );
         }
+        // 形式名詞 こと leads in hiragana; 事 is next, above 古都/糊塗/殊/琴.
+        let koto: Vec<&str> = dict.lookup("こと").iter().map(|e| e.surface.as_str()).collect();
+        assert_eq!(&koto[..2], &["こと", "事"], "{koto:?}");
         // Context-dependent pairs are intentionally NOT force-ordered here —
         // the LLM decides these from context.
         let ame = dict.lookup("あめ");
@@ -3763,6 +3799,26 @@ mod tests {
         assert!(dict.has_entry("ない", "無い"));
         // 五段 verbs get no bogus 連用形+ない (書きない).
         assert!(!dict.has_entry("かきない", "書きない"));
+    }
+
+    /// A verb in 連体形 modifies the following noun: になることを was
+    /// に+鳴子+と+を, よんだほん was ４+駄本, みるひと was 水松+人.
+    #[test]
+    fn verb_rentai_modifies_noun() {
+        let dict = Dictionary::new();
+        for (reading, want) in [
+            ("になることを", "になることを"),
+            ("いくことを", "行くことを"),
+            ("よんだほん", "読んだ本"),
+            ("みるひと", "見る人"),
+            ("しんぶんをよむひと", "新聞を読む人"),
+        ] {
+            assert_eq!(top1_text(&dict, reading), want, "{reading}");
+        }
+        // The kana よう override must not lift the Verb よう (酔う) into a
+        // 連体形 head: ようなきがします must keep 気が.
+        let t = top1_text(&dict, "ようなきがします");
+        assert!(t.ends_with("な気がします"), "{t}");
     }
 
     /// Everyday adjective over IPADIC's rarer homograph (永い).

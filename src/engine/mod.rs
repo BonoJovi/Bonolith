@@ -1281,6 +1281,21 @@ impl ConversionEngine {
                 })
                 .collect()
         };
+        // Per segment: does the dictionary itself (raw frequency, before the
+        // engine's surface adjustments) rank the kana spelling first? See
+        // KANA_TOP_KEEP_BONUS.
+        let dict_kana_top: Vec<bool> = {
+            let dict = self.shared.dictionary.read().unwrap_or_else(|e| e.into_inner());
+            state
+                .segments
+                .iter()
+                .map(|seg| {
+                    dict.lookup(&seg.reading)
+                        .first()
+                        .is_some_and(|e| e.surface == seg.reading)
+                })
+                .collect()
+        };
 
         let shared = self.shared.clone();
         let result_slot = self.llm_rerank_result.clone();
@@ -1344,6 +1359,13 @@ impl ConversionEngine {
                 // has deliberately reinforced a reading, while a single
                 // selection only nudges near-ties.
                 const USER_LEARNING_WEIGHT: f64 = 0.5;
+                // When the dictionary's own top entry for a segment is the
+                // kana spelling itself (なる Verb 7405 over 鳴る 2888, ない
+                // over 無い …), that is the function-word / 補助動詞 use.
+                // With little context (input starting にな…) the LLM tends
+                // to flip it to a kanji homograph (に鳴る), so the kana top
+                // keeps a small edge; user learning still overrides it.
+                const KANA_TOP_KEEP_BONUS: f64 = 0.15;
                 // Wall-clock cap on the whole rerank pass. Per-request
                 // timeouts already bound each HTTP call at 1.5 s, but a
                 // multi-segment conversion (say 5 segments × 5 candidates)
@@ -1360,7 +1382,8 @@ impl ConversionEngine {
                 let deadline = Instant::now() + RERANK_TOTAL_BUDGET;
                 let mut reranked_segments: Vec<(String, Vec<String>)> = Vec::new();
 
-                for (reading, candidates) in &seg_info {
+                for (seg_idx, (reading, candidates)) in seg_info.iter().enumerate() {
+                    let kana_is_dict_top = dict_kana_top.get(seg_idx).copied().unwrap_or(false);
                     // A per-segment score() failure inside score_by_logprob
                     // arms the cooldown; from that point the scorer would
                     // hand back the neutral fallback for every remaining
@@ -1430,8 +1453,15 @@ impl ConversionEngine {
                                 break;
                             }
                             let rank_base = 1.0 - (i as f64 / rerank_count as f64) * 0.3;
-                            let combined =
-                                rank_base * 0.4 + llm_score * 0.6 + user * USER_LEARNING_WEIGHT;
+                            let kana_keep = if i == 0 && kana_is_dict_top && surface == reading {
+                                KANA_TOP_KEEP_BONUS
+                            } else {
+                                0.0
+                            };
+                            let combined = rank_base * 0.4
+                                + llm_score * 0.6
+                                + user * USER_LEARNING_WEIGHT
+                                + kana_keep;
                             top_with_scores.push((i, combined));
                         }
                         if scorer_lost {
