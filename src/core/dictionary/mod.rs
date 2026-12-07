@@ -243,6 +243,39 @@ const PRIORITY_OVERRIDES: &[(&str, &str, u32)] = &[
     // あつい: 篤い (5304) sat above 暑い (5302). Also lifts the generated
     // 暑く/暑さ via load_i_adjective_renyou_forms.
     ("あつい", "暑い", 5400),
+    // ながい: 永い (5232) sat above the everyday 長い (3962).
+    ("ながい", "長い", 5400),
+    // みせ: 店 (2403) was buried under 見世 (4420), so ちかくのみせ lost
+    // the み to のみ and came out 近くのみ畝.
+    ("みせ", "店", 4500),
+    // こうえん: 公園 (4447) sat below 高遠/宏遠 (5165/5153).
+    ("こうえん", "公園", 5200),
+    // はなし: the everyday noun 話 (2193) was buried under 噺 (4403, rakugo)
+    // and 話し (4228). Installed builds only got 長い話 through learning.
+    ("はなし", "話", 4500),
+    // らくご: 落語 (4378) sat below the 落ご/落伍/落後 tie (4426).
+    ("らくご", "落語", 4500),
+    // 咲く family: IPADIC ranks 咲く (1554) under 柵/索/割く/裂く and 咲いた
+    // (3698) under 裂いた/割いた, while the rare 4-char 花笠 (4145) earns the
+    // DP's long-word bonus — はながさく came out 花笠+苦 instead of
+    // 花+が+咲く.
+    ("さく", "咲く", 3300),           // was 1554; kept below 柵 (3372) so さくを stays 柵を
+    ("さいた", "咲いた", 4100),
+    ("さいて", "咲いて", 4100),
+    ("さいている", "咲いている", 4100),
+    ("さいています", "咲いています", 4100),
+    ("さいていた", "咲いていた", 4100),
+    ("さいていない", "咲いていない", 4100),
+    ("さきます", "咲きます", 5800),
+    ("はながさ", "花笠", 3000),       // was 4145
+    // ます forms that seed the generated 〜たい family
+    // (load_verb_desiderative_forms): 生きます (9162) outranked 行きます
+    // (8100), 遭/遇います (5086) outranked 会います (5046), and 欠きます
+    // (3944) outranked 書きます (3868), so いきたい / あいたい / かきたい
+    // came out 生きたい / 遭いたい / 欠きたい.
+    ("いきます", "行きます", 9300),
+    ("あいます", "会います", 5100),
+    ("かきます", "書きます", 4000),   // was 3868, below 欠きます 3944
 ];
 
 /// Hiragana-only サ変 する conjugation pieces registered as Verb entries
@@ -285,6 +318,14 @@ const NOUN_TO_SAHEN_SURU_CONN: f64 = 2.5;
 /// range so adverbial 早く+家に帰る style sentences still parse when no
 /// competing reading exists.
 const ADJ_RENYOU_TO_NOUN_CONN: f64 = 7.0;
+
+/// Connection cost for 連体化 の followed by a Noun.
+///
+/// All particles share one POS slot, whose →Noun cell (3.5) is tuned for
+/// 格助詞/副助詞. But の exists to attach to a following noun (IPADIC's
+/// 連体化 row is far cheaper than 副助詞's), so ちかく+の+みせ (近くの店)
+/// lost to ちかく+のみ+せ (近くのみ畝) by under one point.
+const NO_TO_NOUN_CONN: f64 = 2.0;
 
 pub struct Dictionary {
     entries: Vec<DictionaryEntry>,
@@ -679,6 +720,9 @@ impl Dictionary {
                 // An Adjective segment ending in く is the 連用形 (鈍く / 細く).
                 let prev_is_adj_renyou =
                     prev_pos == Some(PartOfSpeech::Adjective) && chars[i - 1] == 'く';
+                // A Particle segment ending in の is 連体化 の (or ending in it).
+                let prev_is_no =
+                    prev_pos == Some(PartOfSpeech::Particle) && chars[i - 1] == 'の';
 
                 for info in &prefix_infos {
                     for cur_p in 0..PC {
@@ -694,6 +738,8 @@ impl Dictionary {
                             NOUN_TO_SAHEN_SURU_CONN
                         } else if prev_is_adj_renyou && cur_pos == PartOfSpeech::Noun {
                             ADJ_RENYOU_TO_NOUN_CONN
+                        } else if prev_is_no && cur_pos == PartOfSpeech::Noun {
+                            NO_TO_NOUN_CONN
                         } else {
                             connection_cost(prev_pos, cur_pos)
                         };
@@ -1576,9 +1622,17 @@ impl Dictionary {
                                 })
                             })
                             .collect();
-                        cands.extend(
-                            self.probe_2piece_alternatives(&merged_reading, r_role),
-                        );
+                        // The 2-piece probe recovers Noun+Suffix / Prefix+Noun
+                        // compounds. For a Noun+Particle merge its Noun+Noun
+                        // alternatives swallow the particle into a bare
+                        // compound — はなし+が → 花+滋賀 (5581) outranked
+                        // 話が — which can't head a particle-terminated
+                        // bunsetsu, so skip it there.
+                        if !is_noun_particle {
+                            cands.extend(
+                                self.probe_2piece_alternatives(&merged_reading, r_role),
+                            );
+                        }
                         // Sort highest-freq first, then drop duplicate
                         // surfaces globally (not just adjacent — same-surface
                         // entries land far apart when many surfaces share the
@@ -1947,6 +2001,61 @@ impl Dictionary {
         // After the supplements so hand-tuned entries (つよく 7500, …) win the
         // has_entry check and are not duplicated at the lower base freq.
         self.load_i_adjective_renyou_forms();
+        self.load_verb_desiderative_forms();
+    }
+
+    /// Synthesize the desiderative family (〜たい / 〜たくない / 〜たかった /
+    /// 〜たくて) for every kanji verb, derived from its 〜ます form.
+    ///
+    /// `generate_dict` emits 連用形+ます but no 連用形+たい, so only the
+    /// hand-listed 食べたい existed: いきたい fell apart into
+    /// 胃奇態 / 行き+帯. The 〜ます entry already has the right stem
+    /// (行き / 食べ / 書き) for every conjugation class, and its loaded
+    /// frequency (including PRIORITY_OVERRIDES) ranks homographs the same
+    /// way the polite form does.
+    fn load_verb_desiderative_forms(&mut self) {
+        const FORMS: &[&str] = &["たい", "たくない", "たかった", "たくて"];
+        let mut generated: Vec<(String, String, u32)> = Vec::new();
+        for &(reading, surface, pos, _) in builtin_dict::BUILTIN_ENTRIES {
+            if pos != PartOfSpeech::Verb || !surface_contains_kanji(surface) {
+                continue;
+            }
+            let (Some(read_stem), Some(surf_stem)) =
+                (reading.strip_suffix("ます"), surface.strip_suffix("ます"))
+            else {
+                continue;
+            };
+            if read_stem.is_empty() || !surface_contains_kanji(surf_stem) {
+                continue;
+            }
+            let Some(freq) = self
+                .lookup(reading)
+                .iter()
+                .filter(|e| e.surface == surface && e.pos == PartOfSpeech::Verb)
+                .map(|e| e.frequency)
+                .max()
+            else {
+                continue;
+            };
+            for form in FORMS {
+                let r = format!("{read_stem}{form}");
+                let s = format!("{surf_stem}{form}");
+                if !self.has_entry(&r, &s) {
+                    generated.push((r, s, freq));
+                }
+            }
+        }
+        for (reading, surface, frequency) in generated {
+            if self.has_entry(&reading, &surface) {
+                continue;
+            }
+            self.add_entry(DictionaryEntry {
+                reading,
+                surface,
+                pos: PartOfSpeech::Verb,
+                frequency,
+            });
+        }
     }
 
     /// Synthesize the 連用形 family (~く / ~くて / ~くない / 名詞形 ~さ) for
@@ -1965,7 +2074,7 @@ impl Dictionary {
     fn load_i_adjective_renyou_forms(&mut self) {
         const FORMS: &[&str] = &["く", "くて", "くない", "さ"];
         // Collect first: add_entry needs &mut self.
-        let mut generated: Vec<(String, String, u32)> = Vec::new();
+        let mut generated: Vec<(String, String, PartOfSpeech, u32)> = Vec::new();
         for &(reading, surface, pos, _) in builtin_dict::BUILTIN_ENTRIES {
             if pos != PartOfSpeech::Adjective || !surface_contains_kanji(surface) {
                 continue;
@@ -1992,18 +2101,24 @@ impl Dictionary {
                 let r = format!("{read_stem}{form}");
                 let s = format!("{surf_stem}{form}");
                 if !self.has_entry(&r, &s) {
-                    generated.push((r, s, freq));
+                    // 名詞形 〜さ (長さ / 鈍さ) is a noun, not an adjective form.
+                    let pos = if *form == "さ" {
+                        PartOfSpeech::Noun
+                    } else {
+                        PartOfSpeech::Adjective
+                    };
+                    generated.push((r, s, pos, freq));
                 }
             }
         }
-        for (reading, surface, frequency) in generated {
+        for (reading, surface, pos, frequency) in generated {
             if self.has_entry(&reading, &surface) {
                 continue;
             }
             self.add_entry(DictionaryEntry {
                 reading,
                 surface,
-                pos: PartOfSpeech::Adjective,
+                pos,
                 frequency,
             });
         }
@@ -2086,6 +2201,9 @@ impl Dictionary {
             ("でしょう", "でしょう"),
             ("でした", "でした"),
             ("ですが", "ですが"),
+            // 〜みたい (様態): absent from IPADIC as a whole word, so みたい
+            // came out 未対. 見たい stays reachable via the generated 〜たい forms.
+            ("みたい", "みたい"),
             ("ですけど", "ですけど"),
             ("ですから", "ですから"),
             ("ですので", "ですので"),
@@ -3522,6 +3640,61 @@ mod tests {
         assert_eq!(top1_text(&dict, "ほそくせつめい"), "補足説明");
         assert_eq!(top1_text(&dict, "ほそく"), "細く");
         assert_eq!(top1_text(&dict, "にぶくなった"), "鈍くなった");
+    }
+
+    /// 〜たい forms are generated from each verb's 〜ます entry; before,
+    /// only 食べたい existed and いきたい came out 胃奇態 / 行き帯.
+    #[test]
+    fn generated_verb_desiderative_forms() {
+        let dict = Dictionary::new();
+        for (reading, want) in [
+            ("いきたい", "行きたい"),
+            ("はやくいきたい", "早く行きたい"),
+            ("かいたい", "買いたい"),
+            ("あいたい", "会いたい"),
+            ("かきたくない", "書きたくない"),
+            ("たべたかった", "食べたかった"),
+            ("みたい", "みたい"),
+        ] {
+            assert_eq!(top1_text(&dict, reading), want, "{reading}");
+        }
+        assert!(dict.has_entry("みたい", "見たい"));
+    }
+
+    /// 連体化 の attaches to the following noun: ちかくのみせ used to parse
+    /// as 近く+のみ+畝. 副助詞 のみ must still work where it belongs.
+    #[test]
+    fn no_attaches_to_following_noun() {
+        let dict = Dictionary::new();
+        assert_eq!(top1_text(&dict, "ちかくのみせ"), "近くの店");
+        assert_eq!(top1_text(&dict, "ちかくのこうえん"), "近くの公園");
+        assert_eq!(top1_text(&dict, "わたしのめ"), "私の目");
+        assert_eq!(top1_text(&dict, "かいいんのみにゅうじょう"), "会員のみ入場");
+        assert_eq!(top1_text(&dict, "これのみ"), "これのみ");
+    }
+
+    /// A Noun+Particle bunsetsu must not get Noun+Noun alternatives that
+    /// swallow the particle: はなしがある came out 花滋賀ある.
+    #[test]
+    fn noun_particle_merge_skips_compound_probe() {
+        let dict = Dictionary::new();
+        assert_eq!(top1_text(&dict, "はなしがある"), "話がある");
+        assert_eq!(top1_text(&dict, "はなしがあります"), "話があります");
+    }
+
+    /// Everyday adjective over IPADIC's rarer homograph (永い).
+    #[test]
+    fn nagai_prefers_long() {
+        let dict = Dictionary::new();
+        assert_eq!(top1_text(&dict, "ほそくながい"), "細く長い");
+        assert_eq!(top1_text(&dict, "ながいはなし"), "長い話");
+        assert_eq!(top1_text(&dict, "らくごのはなし"), "落語の話");
+        assert_eq!(top1_text(&dict, "はながさく"), "花が咲く");
+        assert_eq!(top1_text(&dict, "はながさいた"), "花が咲いた");
+        assert_eq!(top1_text(&dict, "さくらがさく"), "桜が咲く");
+        assert_eq!(top1_text(&dict, "さくをこえる"), "柵を越える");
+        // 名詞形 〜さ is a Noun, so the DP can't take は+長さ(Adj) paths.
+        assert!(dict.lookup("にぶさ").iter().all(|e| e.pos == PartOfSpeech::Noun));
     }
 
     #[test]
