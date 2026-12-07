@@ -47,8 +47,14 @@ pub struct LlmEngine {
 }
 
 impl LlmEngine {
-    /// Create with the best available scorer.
-    /// Tries HTTP llama-server first, falls back to MockScorer.
+    /// Create the production engine, always backed by llama-server.
+    ///
+    /// If the server isn't reachable yet (the IME commonly starts a moment
+    /// before llama-server finishes loading), use a deferred scorer that
+    /// keeps dictionary order until the server answers, instead of falling
+    /// back to MockScorer for the whole process lifetime — MockScorer's
+    /// kanji-ratio heuristic actively reorders candidates toward rare
+    /// homographs (帰臥 / 古都 / 匪徒) and is meant for tests only.
     pub fn new() -> Self {
         let scorer: Box<dyn LlmScorer> = match HttpLlamaScorer::from_default_endpoint() {
             Some(s) => {
@@ -56,8 +62,10 @@ impl LlmEngine {
                 Box::new(s)
             }
             None => {
-                log::info!("LlmEngine: no LLM server available, using MockScorer");
-                Box::new(MockScorer)
+                log::info!(
+                    "LlmEngine: LLM server not reachable yet; keeping dictionary order until it is"
+                );
+                Box::new(HttpLlamaScorer::deferred_default_endpoint())
             }
         };
         Self {

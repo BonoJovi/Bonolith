@@ -255,6 +255,8 @@ const PRIORITY_OVERRIDES: &[(&str, &str, u32)] = &[
     ("はなし", "話", 4500),
     // らくご: 落語 (4378) sat below the 落ご/落伍/落後 tie (4426).
     ("らくご", "落語", 4500),
+    // どうさ: 動作 (4484) sat below 同左 (4859, the "same as left" table mark).
+    ("どうさ", "動作", 4900),
     // 咲く family: IPADIC ranks 咲く (1554) under 柵/索/割く/裂く and 咲いた
     // (3698) under 裂いた/割いた, while the rare 4-char 花笠 (4145) earns the
     // DP's long-word bonus — はながさく came out 花笠+苦 instead of
@@ -3426,6 +3428,7 @@ mod tests {
             ("かぎ", "鍵"),   // beats 鈎
             ("ひと", "人"),   // beats 匪徒/費途
             ("じしょ", "辞書"), // beats 字書/自署/地所
+            ("どうさ", "動作"), // beats 同左
             ("しよう", "使用"), // beats 至要 (archaic literary compound)
             // verbs
             ("みる", "見る"),     // beats 海松/水松
