@@ -268,6 +268,13 @@ const PRIORITY_OVERRIDES: &[(&str, &str, u32)] = &[
     ("さいていない", "咲いていない", 4100),
     ("さきます", "咲きます", 5800),
     ("はながさ", "花笠", 3000),       // was 4145
+    // 否定の助動詞 ない is written in hiragana, but IPADIC tops the ない
+    // family with 無 surfaces (無けれ Aux 6479, 無い Aux 5110, 無かった
+    // 9876), so いなければ / しなければ came out い無ければ / し無ければ.
+    // 無い stays reachable as a candidate (お金が無い).
+    ("なけれ", "なけれ", 6600),       // was 5955 (Adj) / 4911 (Aux)
+    ("ない", "ない", 5300),           // was 4847 (Adj) / 2577 (Aux)
+    ("なかった", "なかった", 9900),   // was 9774, below 無かった 9876
     // ます forms that seed the generated 〜たい family
     // (load_verb_desiderative_forms): 生きます (9162) outranked 行きます
     // (8100), 遭/遇います (5086) outranked 会います (5046), and 欠きます
@@ -326,6 +333,12 @@ const ADJ_RENYOU_TO_NOUN_CONN: f64 = 7.0;
 /// 連体化 row is far cheaper than 副助詞's), so ちかく+の+みせ (近くの店)
 /// lost to ちかく+のみ+せ (近くのみ畝) by under one point.
 const NO_TO_NOUN_CONN: f64 = 2.0;
+
+/// Connection cost for a Prefix followed by anything other than a
+/// Noun / Suffix / Prefix. A prefix (未 / 故 / 異 …) only attaches to a
+/// noun, but the matrix's Pref→Adj/Aux cells (4.1 / 5.6) were cheap enough
+/// that み+なけれ+ば parsed as 未+なければ instead of 見+なければ.
+const PREFIX_TO_NON_NOUN_CONN: f64 = 8.0;
 
 pub struct Dictionary {
     entries: Vec<DictionaryEntry>,
@@ -740,6 +753,13 @@ impl Dictionary {
                             ADJ_RENYOU_TO_NOUN_CONN
                         } else if prev_is_no && cur_pos == PartOfSpeech::Noun {
                             NO_TO_NOUN_CONN
+                        } else if prev_pos == Some(PartOfSpeech::Prefix)
+                            && !matches!(
+                                cur_pos,
+                                PartOfSpeech::Noun | PartOfSpeech::Suffix | PartOfSpeech::Prefix
+                            )
+                        {
+                            PREFIX_TO_NON_NOUN_CONN
                         } else {
                             connection_cost(prev_pos, cur_pos)
                         };
@@ -2015,6 +2035,12 @@ impl Dictionary {
     /// way the polite form does.
     fn load_verb_desiderative_forms(&mut self) {
         const FORMS: &[&str] = &["たい", "たくない", "たかった", "たくて"];
+        // Negative forms, generated for 一段 verbs only: their 未然形 equals
+        // the 連用形 stem (見ます → 見ない), whereas 五段 changes the vowel
+        // (書きます → 書かない) and needs conjugation data we don't keep.
+        // Without these, 1-kana stems lose to Prefix homographs:
+        // みなければ → 未+なければ, ねない → 根+ない.
+        const NEG_FORMS: &[&str] = &["ない", "なければ", "なかった", "なくて"];
         let mut generated: Vec<(String, String, u32)> = Vec::new();
         for &(reading, surface, pos, _) in builtin_dict::BUILTIN_ENTRIES {
             if pos != PartOfSpeech::Verb || !surface_contains_kanji(surface) {
@@ -2043,6 +2069,33 @@ impl Dictionary {
                 if !self.has_entry(&r, &s) {
                     generated.push((r, s, freq));
                 }
+            }
+            // 一段 iff stem+る is itself a verb with the same kanji stem
+            // (見+る, 食べ+る, 生き+る); 五段 連用形+る (書き+る) is not a word.
+            // カ変 来ます (き+る ≠ くる) fails this and is listed explicitly.
+            let is_ichidan = self.lookup(&format!("{read_stem}る")).iter().any(|e| {
+                e.pos == PartOfSpeech::Verb && e.surface == format!("{surf_stem}る")
+            });
+            if is_ichidan {
+                for form in NEG_FORMS {
+                    let r = format!("{read_stem}{form}");
+                    let s = format!("{surf_stem}{form}");
+                    if !self.has_entry(&r, &s) {
+                        generated.push((r, s, freq));
+                    }
+                }
+            }
+        }
+        // カ変 来る: 未然形 こ, unlike the 連用形 き its ます form gives.
+        if let Some(freq) = self
+            .lookup("きます")
+            .iter()
+            .filter(|e| e.surface == "来ます")
+            .map(|e| e.frequency)
+            .max()
+        {
+            for form in NEG_FORMS {
+                generated.push((format!("こ{form}"), format!("来{form}"), freq));
             }
         }
         for (reading, surface, frequency) in generated {
@@ -2565,6 +2618,10 @@ impl Dictionary {
             ("よわく",     "弱く",     7500),
             ("いない",     "いない",   7300), // keep below 以内(7631) so 以内 still ranks first
             ("いなく",     "いなく",   7300),
+            // 居る (補助動詞) + ない: keep the whole chain hiragana. Without
+            // these いなかった splits as 異(Prefix)+なかった.
+            ("いなければ", "いなければ", 7300),
+            ("いなかった", "いなかった", 7300),
             // Internet slang
             ("わら",   "(笑)",  8000),
             // Additional katakana (general/IT)
@@ -3680,6 +3737,32 @@ mod tests {
         let dict = Dictionary::new();
         assert_eq!(top1_text(&dict, "はなしがある"), "話がある");
         assert_eq!(top1_text(&dict, "はなしがあります"), "話があります");
+    }
+
+    /// 否定の助動詞 ない is hiragana, and 一段/カ変 negatives are whole words:
+    /// いなければ was い+無ければ, たべない was 給べ+無い, みなければ was
+    /// 未+無ければ.
+    #[test]
+    fn negative_auxiliary_is_hiragana() {
+        let dict = Dictionary::new();
+        for (reading, want) in [
+            ("いなければ", "いなければ"),
+            ("いなかった", "いなかった"),
+            ("しなければ", "しなければ"),
+            ("なければ", "なければ"),
+            ("たべない", "食べない"),
+            ("たべなければ", "食べなければ"),
+            ("みなければ", "見なければ"),
+            ("こなければ", "来なければ"),
+            ("こない", "来ない"),
+            ("ねない", "寝ない"),
+        ] {
+            assert_eq!(top1_text(&dict, reading), want, "{reading}");
+        }
+        // 無い stays reachable (お金が無い).
+        assert!(dict.has_entry("ない", "無い"));
+        // 五段 verbs get no bogus 連用形+ない (書きない).
+        assert!(!dict.has_entry("かきない", "書きない"));
     }
 
     /// Everyday adjective over IPADIC's rarer homograph (永い).
