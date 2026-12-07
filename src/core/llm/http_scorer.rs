@@ -132,6 +132,50 @@ fn logprob_to_score(avg_logprob: f64) -> f64 {
 }
 
 impl HttpLlamaScorer {
+    /// Build a scorer for `endpoint` without requiring the server to be up,
+    /// with the failure cooldown already armed: `is_available()` is false
+    /// for the first `WARNED_COOLDOWN`, so reranks keep dictionary order,
+    /// and the first score() after it re-probes the server.
+    ///
+    /// Used at engine startup when the health check fails (the IME often
+    /// starts before llama-server has loaded its model — e.g. right after
+    /// install.sh restarts both). The old fallback was MockScorer for the
+    /// whole process lifetime, which silently reordered candidates toward
+    /// kanji-dense rare words (気が → 帰臥, こと → 古都, 人 → 匪徒) until the
+    /// IME was restarted.
+    pub fn new_deferred(endpoint: &str) -> Self {
+        let scorer = Self {
+            endpoint: endpoint.to_string(),
+            agent: Self::scoring_agent(),
+            warned_at: AtomicU64::new(0),
+        };
+        scorer.mark_failed();
+        scorer
+    }
+
+    /// `new_deferred` on the default (or `BONOLITH_LLM_ENDPOINT`) endpoint.
+    pub fn deferred_default_endpoint() -> Self {
+        Self::new_deferred(&Self::default_endpoint())
+    }
+
+    fn default_endpoint() -> String {
+        std::env::var("BONOLITH_LLM_ENDPOINT").unwrap_or_else(|_| DEFAULT_ENDPOINT.to_string())
+    }
+
+    /// Agent for scoring requests. `timeout_global` is the hard ceiling:
+    /// without it a llama-server whose KV is cold (or whose parent process
+    /// wedged) could stall Space indefinitely because header-response wait
+    /// defaults to unbounded.
+    fn scoring_agent() -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(HEALTH_TIMEOUT))
+            .timeout_recv_response(Some(SCORE_RECV_RESPONSE_TIMEOUT))
+            .timeout_recv_body(Some(SCORE_TIMEOUT))
+            .timeout_global(Some(SCORE_GLOBAL_TIMEOUT))
+            .build()
+            .new_agent()
+    }
+
     /// Connect to a llama-server at the given endpoint.
     /// Returns None if the server is not reachable.
     pub fn new(endpoint: &str) -> Option<Self> {
@@ -162,21 +206,9 @@ impl HttpLlamaScorer {
             }
         }
 
-        // Use longer timeouts for actual scoring requests. `timeout_global`
-        // is the hard ceiling: without it a llama-server whose KV is cold
-        // (or whose parent process wedged) could stall Space indefinitely
-        // because header-response wait defaults to unbounded.
-        let agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(HEALTH_TIMEOUT))
-            .timeout_recv_response(Some(SCORE_RECV_RESPONSE_TIMEOUT))
-            .timeout_recv_body(Some(SCORE_TIMEOUT))
-            .timeout_global(Some(SCORE_GLOBAL_TIMEOUT))
-            .build()
-            .new_agent();
-
         Some(Self {
             endpoint: endpoint.to_string(),
-            agent,
+            agent: Self::scoring_agent(),
             warned_at: AtomicU64::new(0),
         })
     }
@@ -211,9 +243,7 @@ impl HttpLlamaScorer {
 
     /// Connect to the default endpoint, checking BONOLITH_LLM_ENDPOINT env var.
     pub fn from_default_endpoint() -> Option<Self> {
-        let endpoint = std::env::var("BONOLITH_LLM_ENDPOINT")
-            .unwrap_or_else(|_| DEFAULT_ENDPOINT.to_string());
-        Self::new(&endpoint)
+        Self::new(&Self::default_endpoint())
     }
 
     /// Score a candidate by its contextual log-probability.
@@ -450,5 +480,20 @@ mod tests {
         }
         // The model isn't perfect, but it should clear a clear majority.
         assert!(correct >= 4, "only {correct}/5 homophone cases correct");
+    }
+
+    /// A scorer built while llama-server is down starts in cooldown: the
+    /// rerank keeps dictionary order and score() makes no network call.
+    /// Once the cooldown has elapsed it is eligible to re-probe.
+    #[test]
+    fn deferred_scorer_starts_unavailable_then_reprobes() {
+        // Port 1: nothing listens, and score() must not even try.
+        let scorer = HttpLlamaScorer::new_deferred("http://127.0.0.1:1");
+        assert!(!scorer.is_available());
+        assert_eq!(scorer.score("", "テスト"), 0.5);
+        // Simulate the cooldown having elapsed.
+        let past = HttpLlamaScorer::now_secs().saturating_sub(WARNED_COOLDOWN.as_secs() + 1);
+        scorer.warned_at.store(past, Ordering::Relaxed);
+        assert!(scorer.is_available());
     }
 }
