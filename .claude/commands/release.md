@@ -56,6 +56,15 @@ gh pr create -B main -H dev \
   --body "$(git log --oneline main..dev)"
 ```
 
+**Auto-review is skipped while the repo has fewer than 10 stars**
+(CodeRabbit posts "This repository does not receive automatic reviews
+because it has fewer than 10 stars"). Until then, request the review
+manually right after opening the PR:
+
+```bash
+gh pr comment <PR#> --body "@coderabbitai review"
+```
+
 Wait for CodeRabbit to complete its review before merging. Address
 findings on dev with follow-up commits (the PR updates in place);
 comment `@coderabbitai review` on the PR to re-request review if needed.
