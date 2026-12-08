@@ -25,7 +25,20 @@ import ctypes
 import os
 import subprocess
 import sys
-import sysconfig
+
+
+def _gtk3_libdir():
+    """Directory of the libgtk-3 this process loads, or None."""
+    try:
+        ctypes.CDLL("libgtk-3.so.0")
+        with open("/proc/self/maps", encoding="utf-8") as maps:
+            for line in maps:
+                path = line.split(maxsplit=5)[-1].strip()
+                if os.path.basename(path).startswith("libgtk-3.so"):
+                    return os.path.dirname(os.path.realpath(path))
+    except OSError:
+        pass
+    return None
 
 
 def _gtk3_im_module_paths():
@@ -41,16 +54,13 @@ def _gtk3_im_module_paths():
         caches = [os.path.join(os.environ["GTK_EXE_PREFIX"], "lib",
                                "gtk-3.0", "3.0.0", "immodules.cache")]
     else:
-        # This python process hosts the dialog's GTK, so its architecture
-        # picks the libdir (an i386 cache must not shadow the x86_64 one).
-        multiarch = sysconfig.get_config_var("MULTIARCH")
-        candidates = ([f"/usr/lib/{multiarch}"] if multiarch else []) + [
-            "/usr/lib64", "/usr/lib"]
-        caches = [
-            c for c in (os.path.join(d, "gtk-3.0", "3.0.0", "immodules.cache")
-                        for d in candidates)
-            if os.path.isfile(c)
-        ][:1]
+        # GTK3 reads GTK_LIBDIR/gtk-3.0/3.0.0/immodules.cache, GTK_LIBDIR
+        # being the directory libgtk-3 itself lives in. Load the library
+        # this process will use (gi loads the same one) and ask where it
+        # came from, rather than guessing from the distro layout.
+        libdir = _gtk3_libdir()
+        caches = ([os.path.join(libdir, "gtk-3.0", "3.0.0", "immodules.cache")]
+                  if libdir else [])
     paths = {}
     for cache in caches:
         try:
