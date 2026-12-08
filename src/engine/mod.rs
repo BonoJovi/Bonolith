@@ -1236,9 +1236,7 @@ impl ConversionEngine {
                     let kana_score = kana_user * 2.0 + 0.1; // small base + user learning
                     let insert_pos = entries
                         .iter()
-                        .position(|e| {
-                            Self::effective_score_with(&user_scorer, &seg.reading, e) < kana_score
-                        })
+                        .position(|e| score(e) < kana_score)
                         .unwrap_or(candidates.len());
                     candidates.insert(insert_pos, seg.reading.clone());
                 }

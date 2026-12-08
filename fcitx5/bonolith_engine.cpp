@@ -427,6 +427,20 @@ static std::string runProcessCaptureStdout(
     return result;
 }
 
+/// GTK_IM_MODULE value for the GTK dialogs: fcitx first, then whatever
+/// the parent environment already asked for (GTK3 takes a colon list and
+/// falls through to the next module). Keeps e.g. a parent `xim` usable
+/// when the GTK3 fcitx module is not installed.
+static std::string dialogGtkImModuleEnv() {
+    std::string value = "fcitx";
+    const char *parent = std::getenv("GTK_IM_MODULE");
+    if (parent && *parent && std::string(parent) != "fcitx") {
+        value += ":";
+        value += parent;
+    }
+    return "GTK_IM_MODULE=" + value;
+}
+
 /// Helper: run zenity with `args`. See runProcessCaptureStdout for the
 /// shell-free spawn contract.
 static std::string runZenity(const std::vector<std::string> &args) {
@@ -463,14 +477,14 @@ void BonolithEngine::runWordRegister() {
     // Custom GTK dialog that re-activates Fcitx5 on every entry focus-in,
     // so 単語 stays 日本語ON even after Tab. Output: "<reading>|<surface>".
     // GDK_BACKEND=x11 forces XWayland on Wayland sessions so the D-Bus
-    // activate can reach fcitx5-remote. GTK_IM_MODULE=fcitx is required
-    // alongside it: desktops that don't export GTK_IM_MODULE (e.g. COSMIC
+    // activate can reach fcitx5-remote. GTK_IM_MODULE with fcitx first is
+    // required alongside it (the parent's value is kept as a fallback): desktops that don't export GTK_IM_MODULE (e.g. COSMIC
     // on Pop!_OS 26.04) leave GTK3-on-X11 to pick im-xim by locale, which
     // with no XMODIFIERS connects to nothing — the dialog then has no IME.
     std::string result = runProcessCaptureStdout(
         "/usr/bin/python3",
         {"/usr/share/bonolith/scripts/bonolith_word_register.py", "fcitx5"},
-        {"GDK_BACKEND=x11", "GTK_IM_MODULE=fcitx"});
+        {"GDK_BACKEND=x11", dialogGtkImModuleEnv()});
     if (result.empty()) return;
 
     auto sep = result.find('|');
@@ -612,7 +626,7 @@ void BonolithEngine::runManageDict() {
              "fcitx5", "--mode", "edit",
              "--reading", selReading,
              "--surface", selSurface},
-            {"GDK_BACKEND=x11", "GTK_IM_MODULE=fcitx"});
+            {"GDK_BACKEND=x11", dialogGtkImModuleEnv()});
         if (result.empty()) return;
 
         auto sep = result.find('|');

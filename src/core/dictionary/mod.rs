@@ -2182,6 +2182,11 @@ impl Dictionary {
             if read_stem.chars().count() < 2 || surf_stem.is_empty() {
                 continue;
             }
+            // 〜いい compounds (格好いい, 仲いい) conjugate through よい:
+            // the 連用形 is 〜よく, never 〜いく.
+            if reading.ends_with("いい") {
+                continue;
+            }
             for form in FORMS {
                 let r = format!("{read_stem}{form}");
                 let s = format!("{surf_stem}{form}");
@@ -3714,6 +3719,9 @@ mod tests {
         // 1-kana stems are skipped (よく adverb / 行く must not be shadowed).
         assert!(!dict.has_entry("よく", "良く") || dict.lookup("よく")[0].surface == "よく");
         assert_eq!(dict.lookup("いく")[0].surface, "行く");
+        // 〜いい compounds conjugate through よい: no 格好いく / 格好いさ.
+        assert!(!dict.has_entry("かっこういく", "格好いく"));
+        assert!(!dict.has_entry("かっこういさ", "格好いさ"));
     }
 
     /// 気がする: the only whole きが entries used to be rare 帰臥/起臥, so

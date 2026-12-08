@@ -43,8 +43,9 @@ git push origin dev
 
 ### 4. Open PR dev → main (CodeRabbit review gate)
 
-**Never merge dev → main directly.** CodeRabbit's auto-review
-(`.coderabbit.yaml`) runs on PRs targeting `main` / `dev`; a
+**Never merge dev → main directly.** CodeRabbit's review
+(`.coderabbit.yaml`) runs on PRs targeting `main` / `dev` (automatically
+once the repo has 10+ stars, otherwise by manual request — see below); a
 fast-forward merge from the terminal skips the review entirely, and
 every fix in the release ships unreviewed (v3.1.10 hit this — 22 bug
 fixes were reviewed only after release). Keep `[wip]` /
@@ -64,6 +65,9 @@ manually right after opening the PR:
 ```bash
 gh pr comment <PR#> --body "@coderabbitai review"
 ```
+
+Don't push to dev while that review is running: a new head commit
+aborts it ("Head commit changed") and it has to be requested again.
 
 Wait for CodeRabbit to complete its review before merging. Address
 findings on dev with follow-up commits (the PR updates in place);
