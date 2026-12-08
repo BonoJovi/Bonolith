@@ -21,10 +21,71 @@ exit:   0 on OK, 1 on Cancel / invalid args.
 """
 
 import argparse
+import ctypes
+import glob
+import os
 import subprocess
 import sys
 
-import gi
+
+def _gtk3_im_module_paths():
+    """Map GTK3 IM context ids to their module files from immodules.cache."""
+    caches = [os.environ["GTK_IM_MODULE_FILE"]] if os.environ.get(
+        "GTK_IM_MODULE_FILE") else (
+        glob.glob("/usr/lib/*/gtk-3.0/3.0.0/immodules.cache")
+        + glob.glob("/usr/lib64/gtk-3.0/3.0.0/immodules.cache")
+        + glob.glob("/usr/lib/gtk-3.0/3.0.0/immodules.cache"))
+    paths = {}
+    for cache in caches:
+        try:
+            with open(cache, encoding="utf-8") as f:
+                module = None
+                for line in f:
+                    line = line.strip()
+                    if not line.startswith('"'):
+                        continue
+                    fields = line.split('"')
+                    # A module path line is one lone quoted string; the
+                    # context lines after it start with the quoted id.
+                    if len(fields) == 3:
+                        module = fields[1]
+                    elif module:
+                        paths.setdefault(fields[1], module)
+        except OSError:
+            continue
+    return paths
+
+
+def _drop_unloadable_im_modules():
+    """Remove GTK_IM_MODULE entries whose GTK3 module can't be loaded.
+
+    GTK3 takes the first *registered* id of a colon list, and if loading
+    that module fails it falls back to GtkIMContextSimple instead of the
+    next id. Must run before Gtk is imported.
+    """
+    value = os.environ.get("GTK_IM_MODULE", "")
+    if ":" not in value:
+        return
+    paths = _gtk3_im_module_paths()
+    ids = [i for i in value.split(":") if i]
+    # Unregistered ids are skipped by GTK itself; test the first
+    # registered one and drop it if its module won't load.
+    for i in list(ids):
+        if i not in paths:
+            continue
+        try:
+            ctypes.CDLL(paths[i])
+            break
+        except OSError:
+            ids.remove(i)
+    os.environ["GTK_IM_MODULE"] = ":".join(ids)
+    if not ids:
+        del os.environ["GTK_IM_MODULE"]
+
+
+_drop_unloadable_im_modules()
+
+import gi  # noqa: E402
 
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gio, GLib, Gtk  # noqa: E402

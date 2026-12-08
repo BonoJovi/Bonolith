@@ -5,12 +5,10 @@
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
-#include <fstream>
 #include <thread>
 
 #include <errno.h>
 #include <fcntl.h>
-#include <glob.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -429,59 +427,16 @@ static std::string runProcessCaptureStdout(
     return result;
 }
 
-/// True unless GTK3's immodules.cache maps the `fcitx` id to a module
-/// file that can't be read (stale cache after the GTK3 frontend was
-/// removed). GTK would pick that entry, fail to load it and drop to
-/// GtkIMContextSimple without trying the next module in a colon list.
-/// No cache found / no fcitx entry → true: GTK then skips fcitx itself.
-static bool gtk3FcitxModuleUsable() {
-    std::vector<std::string> caches;
-    if (const char *f = std::getenv("GTK_IM_MODULE_FILE"); f && *f) {
-        caches.emplace_back(f);
-    } else {
-        glob_t g{};
-        int flags = 0;
-        for (const char *pat : {"/usr/lib/*/gtk-3.0/3.0.0/immodules.cache",
-                                "/usr/lib64/gtk-3.0/3.0.0/immodules.cache",
-                                "/usr/lib/gtk-3.0/3.0.0/immodules.cache"}) {
-            // GLOB_APPEND only once g holds a successful result.
-            if (glob(pat, flags, nullptr, &g) == 0) flags = GLOB_APPEND;
-        }
-        for (size_t i = 0; i < g.gl_pathc; ++i) caches.emplace_back(g.gl_pathv[i]);
-        globfree(&g);
-    }
-    for (const auto &cache : caches) {
-        std::ifstream in(cache);
-        std::string line, module;
-        while (std::getline(in, line)) {
-            if (line.empty() || line[0] == '#') continue;
-            // A module path line is a lone quoted string; the context
-            // lines that follow it start with the quoted context id.
-            if (line.rfind("\"/", 0) == 0) {
-                auto close = line.find('"', 1);
-                if (close != std::string::npos) module = line.substr(1, close - 1);
-            } else if (line.rfind("\"fcitx\" ", 0) == 0 && !module.empty()) {
-                return access(module.c_str(), R_OK) == 0;
-            }
-        }
-    }
-    return true;
-}
-
 /// GTK_IM_MODULE value for the GTK dialogs: fcitx first, then whatever
-/// the parent environment already asked for (GTK3 takes a colon list and
-/// falls through to the next module when fcitx isn't registered). Keeps
-/// e.g. a parent `xim` usable when the GTK3 fcitx module is not
-/// installed; when the cache still lists fcitx but its file is gone,
-/// the parent value is used alone (GTK would not fall through then).
+/// the parent environment already asked for (e.g. `fcitx:xim`). The
+/// dialog script itself drops any entry whose GTK3 module fails to load
+/// before GTK starts (GTK would not fall through a colon list after a
+/// load failure), so a parent `xim` stays usable without the fcitx
+/// GTK3 frontend.
 static std::string dialogGtkImModuleEnv() {
-    const char *parent = std::getenv("GTK_IM_MODULE");
-    const bool has_parent = parent && *parent && std::string(parent) != "fcitx";
-    if (has_parent && !gtk3FcitxModuleUsable()) {
-        return std::string("GTK_IM_MODULE=") + parent;
-    }
     std::string value = "fcitx";
-    if (has_parent) {
+    const char *parent = std::getenv("GTK_IM_MODULE");
+    if (parent && *parent && std::string(parent) != "fcitx") {
         value += ":";
         value += parent;
     }
