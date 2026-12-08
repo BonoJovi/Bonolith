@@ -22,10 +22,10 @@ exit:   0 on OK, 1 on Cancel / invalid args.
 
 import argparse
 import ctypes
-import glob
 import os
 import subprocess
 import sys
+import sysconfig
 
 
 def _gtk3_im_module_paths():
@@ -41,9 +41,16 @@ def _gtk3_im_module_paths():
         caches = [os.path.join(os.environ["GTK_EXE_PREFIX"], "lib",
                                "gtk-3.0", "3.0.0", "immodules.cache")]
     else:
-        caches = (glob.glob("/usr/lib/*/gtk-3.0/3.0.0/immodules.cache")
-                  + glob.glob("/usr/lib64/gtk-3.0/3.0.0/immodules.cache")
-                  + glob.glob("/usr/lib/gtk-3.0/3.0.0/immodules.cache"))
+        # This python process hosts the dialog's GTK, so its architecture
+        # picks the libdir (an i386 cache must not shadow the x86_64 one).
+        multiarch = sysconfig.get_config_var("MULTIARCH")
+        candidates = ([f"/usr/lib/{multiarch}"] if multiarch else []) + [
+            "/usr/lib64", "/usr/lib"]
+        caches = [
+            c for c in (os.path.join(d, "gtk-3.0", "3.0.0", "immodules.cache")
+                        for d in candidates)
+            if os.path.isfile(c)
+        ][:1]
     paths = {}
     for cache in caches:
         try:
