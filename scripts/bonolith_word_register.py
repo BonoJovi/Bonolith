@@ -29,12 +29,21 @@ import sys
 
 
 def _gtk3_im_module_paths():
-    """Map GTK3 IM context ids to their module files from immodules.cache."""
-    caches = [os.environ["GTK_IM_MODULE_FILE"]] if os.environ.get(
-        "GTK_IM_MODULE_FILE") else (
-        glob.glob("/usr/lib/*/gtk-3.0/3.0.0/immodules.cache")
-        + glob.glob("/usr/lib64/gtk-3.0/3.0.0/immodules.cache")
-        + glob.glob("/usr/lib/gtk-3.0/3.0.0/immodules.cache"))
+    """Map GTK3 IM context ids to their module files from immodules.cache.
+
+    Reads the cache GTK3 itself would (gtk_rc_get_im_module_file):
+    $GTK_IM_MODULE_FILE, else $GTK_EXE_PREFIX/lib/gtk-3.0/3.0.0/, else
+    the distro libdir.
+    """
+    if os.environ.get("GTK_IM_MODULE_FILE"):
+        caches = [os.environ["GTK_IM_MODULE_FILE"]]
+    elif os.environ.get("GTK_EXE_PREFIX"):
+        caches = [os.path.join(os.environ["GTK_EXE_PREFIX"], "lib",
+                               "gtk-3.0", "3.0.0", "immodules.cache")]
+    else:
+        caches = (glob.glob("/usr/lib/*/gtk-3.0/3.0.0/immodules.cache")
+                  + glob.glob("/usr/lib64/gtk-3.0/3.0.0/immodules.cache")
+                  + glob.glob("/usr/lib/gtk-3.0/3.0.0/immodules.cache"))
     paths = {}
     for cache in caches:
         try:
