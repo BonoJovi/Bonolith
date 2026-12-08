@@ -427,6 +427,22 @@ static std::string runProcessCaptureStdout(
     return result;
 }
 
+/// GTK_IM_MODULE value for the GTK dialogs: fcitx first, then whatever
+/// the parent environment already asked for (e.g. `fcitx:xim`). The
+/// dialog script itself drops any entry whose GTK3 module fails to load
+/// before GTK starts (GTK would not fall through a colon list after a
+/// load failure), so a parent `xim` stays usable without the fcitx
+/// GTK3 frontend.
+static std::string dialogGtkImModuleEnv() {
+    std::string value = "fcitx";
+    const char *parent = std::getenv("GTK_IM_MODULE");
+    if (parent && *parent && std::string(parent) != "fcitx") {
+        value += ":";
+        value += parent;
+    }
+    return "GTK_IM_MODULE=" + value;
+}
+
 /// Helper: run zenity with `args`. See runProcessCaptureStdout for the
 /// shell-free spawn contract.
 static std::string runZenity(const std::vector<std::string> &args) {
@@ -463,11 +479,14 @@ void BonolithEngine::runWordRegister() {
     // Custom GTK dialog that re-activates Fcitx5 on every entry focus-in,
     // so 単語 stays 日本語ON even after Tab. Output: "<reading>|<surface>".
     // GDK_BACKEND=x11 forces XWayland on Wayland sessions so the D-Bus
-    // activate can reach fcitx5-remote.
+    // activate can reach fcitx5-remote. GTK_IM_MODULE with fcitx first is
+    // required alongside it (the parent's value is kept as a fallback): desktops that don't export GTK_IM_MODULE (e.g. COSMIC
+    // on Pop!_OS 26.04) leave GTK3-on-X11 to pick im-xim by locale, which
+    // with no XMODIFIERS connects to nothing — the dialog then has no IME.
     std::string result = runProcessCaptureStdout(
         "/usr/bin/python3",
         {"/usr/share/bonolith/scripts/bonolith_word_register.py", "fcitx5"},
-        {"GDK_BACKEND=x11"});
+        {"GDK_BACKEND=x11", dialogGtkImModuleEnv()});
     if (result.empty()) return;
 
     auto sep = result.find('|');
@@ -601,14 +620,15 @@ void BonolithEngine::runManageDict() {
     } else if (action == "編集") {
         // Reuse the GTK register dialog in edit mode (prefilled).
         // GDK_BACKEND=x11 forces XWayland on Wayland so the D-Bus
-        // activate reaches fcitx5-remote.
+        // activate reaches fcitx5-remote; GTK_IM_MODULE=fcitx pins the IM
+        // module (see runWordRegister).
         std::string result = runProcessCaptureStdout(
             "/usr/bin/python3",
             {"/usr/share/bonolith/scripts/bonolith_word_register.py",
              "fcitx5", "--mode", "edit",
              "--reading", selReading,
              "--surface", selSurface},
-            {"GDK_BACKEND=x11"});
+            {"GDK_BACKEND=x11", dialogGtkImModuleEnv()});
         if (result.empty()) return;
 
         auto sep = result.find('|');

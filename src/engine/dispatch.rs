@@ -90,6 +90,62 @@ pub const HYPER_MASK: u32 = 1 << 27; // Hyper (IBus virtual bit; was 1<<5=Mod3 b
 pub const META_MASK: u32 = 1 << 28; // Meta
 pub const RELEASE_MASK: u32 = 1 << 30;
 
+/// Fold ASCII uppercase (A-Z) to lowercase (a-z) for press/release
+/// pairing. Shift+A presses arrive as 0x41, but if the user lets go of
+/// Shift first the A release arrives as 0x61; folding both sides keeps
+/// the pair matched (bug [28]).
+pub fn unshift_letter(keyval: u32) -> u32 {
+    if (0x41..=0x5A).contains(&keyval) {
+        keyval + 0x20
+    } else {
+        keyval
+    }
+}
+
+/// Pairs key releases with the presses the IME consumed.
+///
+/// A release must be consumed **exactly when its press was consumed**.
+/// Eating the release of a press that was passed through is the
+/// dangerous direction: on Wayland the client runs key auto-repeat
+/// itself, so a forwarded press without its release looks like a held
+/// key. Fcitx5's input-method-v2 frontend forwards unhandled presses to
+/// the app via the virtual keyboard and only forwards the release if we
+/// don't filter it — so "Backspace (passed through, preedit empty) →
+/// type a letter before letting go (preedit now non-empty) → Backspace
+/// release eaten" left the app auto-repeating Backspace and deleting
+/// text on its own. The old gate ("consume every release while
+/// composing") did exactly that.
+///
+/// Every press updates the record (insert when consumed, remove when
+/// passed through), so a stale entry left by a release that went to
+/// another input context self-heals on the next press of that key.
+#[derive(Debug, Default)]
+pub struct ReleaseTracker {
+    owed: std::collections::HashSet<u32>,
+}
+
+impl ReleaseTracker {
+    /// Record the outcome of a press.
+    pub fn record_press(&mut self, keyval: u32, consumed: bool) {
+        let key = unshift_letter(keyval);
+        if consumed {
+            self.owed.insert(key);
+        } else {
+            self.owed.remove(&key);
+        }
+    }
+
+    /// Returns true when this release belongs to a press we consumed
+    /// (and should therefore be consumed too).
+    pub fn take_release(&mut self, keyval: u32) -> bool {
+        self.owed.remove(&unshift_letter(keyval))
+    }
+
+    pub fn clear(&mut self) {
+        self.owed.clear();
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct KeyEvent {
     pub keyval: u32,
@@ -587,6 +643,38 @@ fn process_char(engine: &mut ConversionEngine, ch: char) -> DisplayUpdate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A passed-through press must never have its release consumed —
+    /// otherwise Wayland clients auto-repeat the key (the "Backspace
+    /// deletes text by itself" bug on COSMIC + Fcitx5).
+    #[test]
+    fn release_tracker_pairs_only_consumed_presses() {
+        let mut t = ReleaseTracker::default();
+        t.record_press(KEY_BACKSPACE, false);
+        t.record_press(b'k' as u32, true);
+        assert!(!t.take_release(KEY_BACKSPACE));
+        assert!(t.take_release(b'k' as u32));
+        // Released once → not owed any more.
+        assert!(!t.take_release(b'k' as u32));
+    }
+
+    /// Shift released before the letter: press 0x41, release 0x61.
+    #[test]
+    fn release_tracker_folds_shifted_letters() {
+        let mut t = ReleaseTracker::default();
+        t.record_press(0x41, true);
+        assert!(t.take_release(0x61));
+    }
+
+    /// A stale owed entry (release went to another context) is cleared
+    /// by the next passed-through press of the same key.
+    #[test]
+    fn release_tracker_passthrough_press_clears_stale_entry() {
+        let mut t = ReleaseTracker::default();
+        t.record_press(KEY_RETURN, true);
+        t.record_press(KEY_RETURN, false);
+        assert!(!t.take_release(KEY_RETURN));
+    }
 
     fn ev(keyval: u32) -> KeyEvent {
         KeyEvent { keyval, state: 0 }

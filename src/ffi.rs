@@ -14,7 +14,7 @@ use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::core::dictionary::{DictionaryEntry, PartOfSpeech};
 use crate::engine::dispatch::{
-    self, dispatch_key, KeyEvent, KEY_F10, KEY_F6, KEY_F7, KEY_F8, KEY_F9,
+    self, dispatch_key, KeyEvent, ReleaseTracker,
 };
 use crate::engine::{ConversionEngine, SharedCore};
 
@@ -111,6 +111,8 @@ pub struct BonolithUiState {
 pub struct BonolithContext {
     engine: ConversionEngine,
     converting: bool,
+    /// Keys whose press we consumed; only their releases are consumed.
+    releases: ReleaseTracker,
     /// Pending committed text, polled by the framework after handle_key.
     pending_commit: Option<String>,
     /// Cached strings for FFI return values (kept alive between calls).
@@ -135,6 +137,7 @@ pub unsafe extern "C" fn bonolith_context_new() -> *mut BonolithContext {
         let ctx = Box::new(BonolithContext {
             engine: ConversionEngine::new(),
             converting: false,
+            releases: ReleaseTracker::default(),
             pending_commit: None,
             cache_preedit: CString::default(),
             cache_commit: CString::default(),
@@ -164,7 +167,7 @@ pub unsafe extern "C" fn bonolith_context_free(ctx: *mut BonolithContext) {
 /// All key ladder logic (Tab, F6-F10, Space, arrows, printables, etc.)
 /// lives in [`crate::engine::dispatch::dispatch_key`] and is shared with
 /// the IBus frontend. This function handles only the Fcitx5-specific
-/// release policy (consume F6-F10 releases so GTK doesn't open menus)
+/// release policy (consume a release only if its press was consumed)
 /// then delegates.
 ///
 /// After calling this, use bonolith_poll_commit() / bonolith_get_ui_state()
@@ -178,32 +181,20 @@ pub unsafe extern "C" fn bonolith_handle_key(
     ffi_boundary(false, || {
         let Some(ctx) = (unsafe { ctx.as_mut() }) else { return false; };
 
-        // Consume ALL releases while composing — mirrors IBus's
-        // "when enabled, eat every release" behaviour (Devin PR #3
-        // review #9). The prior implementation only ate F6–F10
-        // releases, so a release we should have consumed for
-        // symmetry (Space, Enter, Tab, Escape, any letter whose
-        // press we accepted) leaked through and let a client key
-        // handler observe half of an event pair. Composing =
-        // preedit non-empty OR active conversion; when idle we let
-        // every release through so app shortcuts (Ctrl+C after a
-        // consumed Ctrl+C press we didn't process) still see them.
+        // Consume a release only when we consumed its press. The old
+        // "eat every release while composing" gate swallowed the release
+        // of a passed-through Backspace whenever the user typed the next
+        // letter before letting go; on Wayland (input-method-v2) the app
+        // never saw the release and auto-repeated Backspace, deleting
+        // text on its own. F6–F10 presses are consumed, so their
+        // releases are still eaten (GTK menubar guard) via the tracker.
         if state & dispatch::RELEASE_MASK != 0 {
-            if !ctx.engine.preedit().is_empty() || ctx.converting {
-                return true;
-            }
-            // Keep the F6–F10 fallback for the "release lands after
-            // preedit was cleared" edge case (F10 press converts &
-            // commits, its release still needs eating so GTK doesn't
-            // open the menubar).
-            if matches!(keyval, KEY_F6 | KEY_F7 | KEY_F8 | KEY_F9 | KEY_F10) {
-                return true;
-            }
-            return false;
+            return ctx.releases.take_release(keyval);
         }
 
         let event = KeyEvent { keyval, state };
         let outcome = dispatch_key(&mut ctx.engine, &mut ctx.converting, event);
+        ctx.releases.record_press(keyval, outcome.consumed);
         if let Some(text) = outcome.commit {
             ctx.pending_commit = Some(text);
         }
@@ -852,6 +843,26 @@ fn compress_segments_for_display(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: Backspace pressed with an empty preedit (passed
+    /// through to the app), a letter typed before Backspace is let go,
+    /// then the Backspace release. The release must reach the app, or
+    /// Wayland clients auto-repeat Backspace and delete text by
+    /// themselves. The letter's own release is still consumed.
+    #[test]
+    fn passthrough_backspace_release_not_eaten_while_composing() {
+        let rel = dispatch::RELEASE_MASK;
+        let bs = dispatch::KEY_BACKSPACE;
+        unsafe {
+            let ctx = bonolith_context_new();
+            assert!(!ctx.is_null());
+            assert!(!bonolith_handle_key(ctx, bs, 0), "idle Backspace passes through");
+            assert!(bonolith_handle_key(ctx, b'k' as u32, 0), "letter starts preedit");
+            assert!(!bonolith_handle_key(ctx, bs, rel), "Backspace release must pass through");
+            assert!(bonolith_handle_key(ctx, b'k' as u32, rel), "letter release consumed");
+            bonolith_context_free(ctx);
+        }
+    }
 
     /// Under the MAX_SEGMENTS cap: every segment passes through
     /// unchanged and focus is preserved.

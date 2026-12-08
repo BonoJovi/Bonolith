@@ -21,10 +21,97 @@ exit:   0 on OK, 1 on Cancel / invalid args.
 """
 
 import argparse
+import ctypes
+import os
 import subprocess
 import sys
 
-import gi
+
+def _gtk3_libdir():
+    """Directory of the libgtk-3 this process loads, or None."""
+    try:
+        ctypes.CDLL("libgtk-3.so.0")
+        with open("/proc/self/maps", encoding="utf-8") as maps:
+            for line in maps:
+                path = line.split(maxsplit=5)[-1].strip()
+                if os.path.basename(path).startswith("libgtk-3.so"):
+                    return os.path.dirname(os.path.realpath(path))
+    except OSError:
+        pass
+    return None
+
+
+def _gtk3_im_module_paths():
+    """Map GTK3 IM context ids to their module files from immodules.cache.
+
+    Reads the cache GTK3 itself would (gtk_rc_get_im_module_file):
+    $GTK_IM_MODULE_FILE, else $GTK_EXE_PREFIX/lib/gtk-3.0/3.0.0/, else
+    the distro libdir.
+    """
+    if os.environ.get("GTK_IM_MODULE_FILE"):
+        caches = [os.environ["GTK_IM_MODULE_FILE"]]
+    elif os.environ.get("GTK_EXE_PREFIX"):
+        caches = [os.path.join(os.environ["GTK_EXE_PREFIX"], "lib",
+                               "gtk-3.0", "3.0.0", "immodules.cache")]
+    else:
+        # GTK3 reads GTK_LIBDIR/gtk-3.0/3.0.0/immodules.cache, GTK_LIBDIR
+        # being the directory libgtk-3 itself lives in. Load the library
+        # this process will use (gi loads the same one) and ask where it
+        # came from, rather than guessing from the distro layout.
+        libdir = _gtk3_libdir()
+        caches = ([os.path.join(libdir, "gtk-3.0", "3.0.0", "immodules.cache")]
+                  if libdir else [])
+    paths = {}
+    for cache in caches:
+        try:
+            with open(cache, encoding="utf-8") as f:
+                module = None
+                for line in f:
+                    line = line.strip()
+                    if not line.startswith('"'):
+                        continue
+                    fields = line.split('"')
+                    # A module path line is one lone quoted string; the
+                    # context lines after it start with the quoted id.
+                    if len(fields) == 3:
+                        module = fields[1]
+                    elif module:
+                        paths.setdefault(fields[1], module)
+        except OSError:
+            continue
+    return paths
+
+
+def _drop_unloadable_im_modules():
+    """Remove GTK_IM_MODULE entries whose GTK3 module can't be loaded.
+
+    GTK3 takes the first *registered* id of a colon list, and if loading
+    that module fails it falls back to GtkIMContextSimple instead of the
+    next id. Must run before Gtk is imported.
+    """
+    value = os.environ.get("GTK_IM_MODULE", "")
+    if ":" not in value:
+        return
+    paths = _gtk3_im_module_paths()
+    ids = [i for i in value.split(":") if i]
+    # Unregistered ids are skipped by GTK itself; test the first
+    # registered one and drop it if its module won't load.
+    for i in list(ids):
+        if i not in paths:
+            continue
+        try:
+            ctypes.CDLL(paths[i])
+            break
+        except OSError:
+            ids.remove(i)
+    os.environ["GTK_IM_MODULE"] = ":".join(ids)
+    if not ids:
+        del os.environ["GTK_IM_MODULE"]
+
+
+_drop_unloadable_im_modules()
+
+import gi  # noqa: E402
 
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gio, GLib, Gtk  # noqa: E402

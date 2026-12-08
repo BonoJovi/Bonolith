@@ -3,7 +3,6 @@
 /// Implements org.freedesktop.IBus.Engine via zbus #[interface].
 /// Bridges IBus key events to Bonolith's ConversionEngine and sends
 /// preedit/commit/candidates back via D-Bus signals.
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use log::{debug, info, warn};
@@ -11,28 +10,14 @@ use zbus::object_server::SignalEmitter;
 use zbus::{interface, zvariant, Connection};
 
 use bonolith::core::dictionary::{Dictionary, DictionaryEntry, PartOfSpeech};
-use bonolith::engine::dispatch::{dispatch_key, DisplayUpdate, KeyEvent, KeyOutcome};
+use bonolith::engine::dispatch::{
+    dispatch_key, DisplayUpdate, KeyEvent, KeyOutcome, ReleaseTracker,
+};
 use bonolith::engine::{ConversionEngine, ConversionState, SharedCore};
 
 use super::config::{CompiledToggleKey, BonolithConfig};
 use super::factory::ForceEnable;
 use super::keymap::*;
-
-/// Fold ASCII uppercase (A-Z) to lowercase (a-z) for keyval matching.
-/// Mirrors `CompiledToggleKey::matches`'s Shift+letter normalisation so
-/// pending_release records/lookups survive Shift-first release order:
-/// press "Shift+A" → OS delivers 0x41; release Shift before A → the A
-/// release arrives as 0x61 (Shift no longer set at the release event).
-/// Without folding both sides, the release misses the recorded 0x41
-/// and leaks as a phantom character in XIM-derived clients — the same
-/// symptom bug [13] tackled for non-shifted keys. Bug [28].
-fn unshift_letter(keyval: u32) -> u32 {
-    if (0x41..=0x5A).contains(&keyval) {
-        keyval + 0x20
-    } else {
-        keyval
-    }
-}
 
 /// IBus Engine state
 pub struct BonolithEngine {
@@ -59,7 +44,7 @@ pub struct BonolithEngine {
     /// some XIM/IBus clients synthesise a phantom press+release pair,
     /// injecting the raw char (grave `, Enter, …) into the app. Bounded
     /// implicitly by the number of physical keys the user can hold.
-    pending_release: Mutex<HashSet<u32>>,
+    pending_release: Mutex<ReleaseTracker>,
     /// Wall-clock timestamp of the most recent transition from enabled=true
     /// to enabled=false (Muhenkan-off, toggle-off, disable()). Any release
     /// arriving within `DISABLE_GRACE_MS` after this timestamp is consumed
@@ -76,6 +61,15 @@ pub struct BonolithEngine {
 }
 
 impl BonolithEngine {
+    /// Record whether a press was consumed so its release gets the same
+    /// treatment (see `ReleaseTracker`).
+    fn note_press(&self, keyval: u32, consumed: bool) {
+        self.pending_release
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_press(keyval, consumed);
+    }
+
     pub fn new(config: &BonolithConfig, force: ForceEnable, object_path: String) -> Self {
         let toggle_keys = config.compile_toggle_keys();
         info!(
@@ -90,7 +84,7 @@ impl BonolithEngine {
             toggle_keys,
             force,
             object_path,
-            pending_release: Mutex::new(HashSet::new()),
+            pending_release: Mutex::new(ReleaseTracker::default()),
             disabled_at: Mutex::new(None),
         }
     }
@@ -288,19 +282,20 @@ impl BonolithEngine {
             // Fold A-Z → a-z on lookup so a Shift+letter binding that
             // recorded the uppercase keysym on press still matches when
             // the user releases Shift before the letter (bug [28]).
-            let lookup_key = unshift_letter(keyval);
             let owed = self
                 .pending_release
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&lookup_key);
+                .take_release(keyval);
             if owed {
                 return Ok(true);
             }
-            let enabled = *self.enabled.lock().unwrap_or_else(|e| e.into_inner());
-            if enabled {
-                return Ok(true);
-            }
+            // No blanket "enabled → eat every release" any more: eating
+            // the release of a press we passed through (Backspace with an
+            // empty preedit, then a letter typed before letting go) makes
+            // Wayland clients auto-repeat the key forever. Every consumed
+            // press is recorded in `pending_release`, so only those
+            // releases are eaten.
             // Post-disable grace window: any key whose press we consumed
             // while enabled=true can have its release arrive AFTER a
             // Muhenkan / toggle-off flipped enabled=false. Consuming it
@@ -349,6 +344,7 @@ impl BonolithEngine {
             if keyval == IBUS_KEY_HENKAN_MODE {
                 *self.enabled.lock().unwrap_or_else(|e| e.into_inner()) = true;
                 info!("Bonolith: Henkan → enabled=true (absolute ON)");
+                self.note_press(keyval, true);
                 return Ok(true);
             }
             if keyval == IBUS_KEY_MUHENKAN {
@@ -361,7 +357,7 @@ impl BonolithEngine {
                 self.pending_release
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(unshift_letter(keyval));
+                    .record_press(keyval, true);
                 return Ok(true);
             }
         }
@@ -387,7 +383,7 @@ impl BonolithEngine {
             self.pending_release
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(unshift_letter(keyval));
+                .record_press(keyval, true);
             return Ok(true);
         }
 
@@ -395,11 +391,13 @@ impl BonolithEngine {
         // both here and inside `dispatch_key`, but returning early avoids
         // the engine lock and stays symmetric with the older code path.
         if has_modifier(state) {
+            self.note_press(keyval, false);
             return Ok(false);
         }
 
         let enabled = *self.enabled.lock().unwrap_or_else(|e| e.into_inner());
         if !enabled {
+            self.note_press(keyval, false);
             return Ok(false);
         }
 
@@ -423,6 +421,7 @@ impl BonolithEngine {
             *self.converting.lock().unwrap_or_else(|e| e.into_inner()) = converting_flag;
             (outcome, snapshot)
         };
+        self.note_press(keyval, outcome.consumed);
         self.apply_outcome(&emitter, outcome, conversion_snapshot).await
     }
 
@@ -1398,7 +1397,7 @@ impl BonolithEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::unshift_letter;
+    use bonolith::engine::dispatch::unshift_letter;
 
     /// Bug [28] regression: pending_release records and lookups both go
     /// through `unshift_letter`, so a Shift+A press (delivered as 0x41)

@@ -23,6 +23,13 @@ use crate::core::{
     user_scorer::UserScorer,
 };
 
+/// Candidate-ordering bonus (on the `effective_score_with` scale, where
+/// freq/10000 ≈ 0.3–0.9 and user learning is ×2.0) for entries whose POS
+/// matches the one the segmentation DP chose for the span. Large enough to
+/// beat a ~2000-point raw-frequency gap, small enough that any learned
+/// preference wins.
+const DP_POS_BONUS: f64 = 0.2;
+
 /// Frontend-agnostic key dispatcher shared by the Fcitx5 FFI and IBus
 /// engine. See the module docs for the KeyEvent → KeyOutcome contract.
 pub mod dispatch;
@@ -1191,10 +1198,19 @@ impl ConversionEngine {
             .iter()
             .map(|seg| {
                 let mut entries: Vec<&DictionaryEntry> = seg.candidates.iter().collect();
+                // `Dictionary::segment` puts the best candidate of the POS the
+                // DP chose for this span first (its connection costs picked
+                // it — e.g. 補足 Noun over 細く Adjective before 説明). Keep a
+                // small bonus for that POS so the raw-frequency re-sort
+                // below doesn't undo the decision; user learning (×2.0)
+                // still outweighs it.
+                let dp_pos = seg.candidates.first().map(|e| e.pos);
+                let score = |e: &DictionaryEntry| {
+                    let base = Self::effective_score_with(&user_scorer, &seg.reading, e);
+                    if Some(e.pos) == dp_pos { base + DP_POS_BONUS } else { base }
+                };
                 entries.sort_by(|a, b| {
-                    let score_a = Self::effective_score_with(&user_scorer, &seg.reading, a);
-                    let score_b = Self::effective_score_with(&user_scorer, &seg.reading, b);
-                    score_b.partial_cmp(&score_a).unwrap_or(std::cmp::Ordering::Equal)
+                    score(b).partial_cmp(&score(a)).unwrap_or(std::cmp::Ordering::Equal)
                 });
                 // Dedupe entries by surface — the same kanji surface can
                 // reach us multiple times when IPADIC ships POS variants
@@ -1220,9 +1236,7 @@ impl ConversionEngine {
                     let kana_score = kana_user * 2.0 + 0.1; // small base + user learning
                     let insert_pos = entries
                         .iter()
-                        .position(|e| {
-                            Self::effective_score_with(&user_scorer, &seg.reading, e) < kana_score
-                        })
+                        .position(|e| score(e) < kana_score)
                         .unwrap_or(candidates.len());
                     candidates.insert(insert_pos, seg.reading.clone());
                 }
@@ -1262,6 +1276,21 @@ impl ConversionEngine {
                         .map(|s| (s.clone(), user_scorer.score(&seg.reading, s)))
                         .collect();
                     (seg.reading.clone(), cands)
+                })
+                .collect()
+        };
+        // Per segment: does the dictionary itself (raw frequency, before the
+        // engine's surface adjustments) rank the kana spelling first? See
+        // KANA_TOP_KEEP_BONUS.
+        let dict_kana_top: Vec<bool> = {
+            let dict = self.shared.dictionary.read().unwrap_or_else(|e| e.into_inner());
+            state
+                .segments
+                .iter()
+                .map(|seg| {
+                    dict.lookup(&seg.reading)
+                        .first()
+                        .is_some_and(|e| e.surface == seg.reading)
                 })
                 .collect()
         };
@@ -1328,6 +1357,13 @@ impl ConversionEngine {
                 // has deliberately reinforced a reading, while a single
                 // selection only nudges near-ties.
                 const USER_LEARNING_WEIGHT: f64 = 0.5;
+                // When the dictionary's own top entry for a segment is the
+                // kana spelling itself (なる Verb 7405 over 鳴る 2888, ない
+                // over 無い …), that is the function-word / 補助動詞 use.
+                // With little context (input starting にな…) the LLM tends
+                // to flip it to a kanji homograph (に鳴る), so the kana top
+                // keeps a small edge; user learning still overrides it.
+                const KANA_TOP_KEEP_BONUS: f64 = 0.15;
                 // Wall-clock cap on the whole rerank pass. Per-request
                 // timeouts already bound each HTTP call at 1.5 s, but a
                 // multi-segment conversion (say 5 segments × 5 candidates)
@@ -1344,7 +1380,8 @@ impl ConversionEngine {
                 let deadline = Instant::now() + RERANK_TOTAL_BUDGET;
                 let mut reranked_segments: Vec<(String, Vec<String>)> = Vec::new();
 
-                for (reading, candidates) in &seg_info {
+                for (seg_idx, (reading, candidates)) in seg_info.iter().enumerate() {
+                    let kana_is_dict_top = dict_kana_top.get(seg_idx).copied().unwrap_or(false);
                     // A per-segment score() failure inside score_by_logprob
                     // arms the cooldown; from that point the scorer would
                     // hand back the neutral fallback for every remaining
@@ -1414,8 +1451,15 @@ impl ConversionEngine {
                                 break;
                             }
                             let rank_base = 1.0 - (i as f64 / rerank_count as f64) * 0.3;
-                            let combined =
-                                rank_base * 0.4 + llm_score * 0.6 + user * USER_LEARNING_WEIGHT;
+                            let kana_keep = if i == 0 && kana_is_dict_top && surface == reading {
+                                KANA_TOP_KEEP_BONUS
+                            } else {
+                                0.0
+                            };
+                            let combined = rank_base * 0.4
+                                + llm_score * 0.6
+                                + user * USER_LEARNING_WEIGHT
+                                + kana_keep;
                             top_with_scores.push((i, combined));
                         }
                         if scorer_lost {
