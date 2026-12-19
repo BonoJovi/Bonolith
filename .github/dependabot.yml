@@ -12,6 +12,10 @@ version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
+    # Open PRs against dev, not the default branch (main). main only
+    # receives release PRs from dev; a bump merged straight into main
+    # (as PR #10 was) bypasses the dev -> main release review.
+    target-branch: "dev"
     schedule:
       interval: "monthly"
     groups:
