@@ -17,7 +17,10 @@ Args (positional + optional):
     --surface TEXT      Initial surface (edit mode)
 
 stdout: "<reading>|<surface>" on OK, nothing on Cancel.
-exit:   0 on OK, 1 on Cancel / invalid args.
+exit:   0 on OK, 1 on Cancel, 2 on invalid args (argparse),
+        3 when the dialog itself could not run (missing GTK3 bindings,
+        unexpected error). On 3 the last stderr line is a one-line,
+        user-facing reason that the engine shows in its error notice.
 """
 
 import argparse
@@ -111,10 +114,28 @@ def _drop_unloadable_im_modules():
 
 _drop_unloadable_im_modules()
 
-import gi  # noqa: E402
+# Exit code for "the dialog could not run" — distinct from 1 (Cancel) so
+# the engine can tell a missing dependency from the user closing the
+# dialog. Without it an ImportError exits 1 like Cancel and the menu
+# click looks like it did nothing (e.g. right after an OS reinstall that
+# dropped python3-gi).
+EXIT_DIALOG_FAILED = 3
 
-gi.require_version("Gtk", "3.0")
-from gi.repository import Gio, GLib, Gtk  # noqa: E402
+
+def _fail(message):
+    print(message, file=sys.stderr)
+    sys.exit(EXIT_DIALOG_FAILED)
+
+
+try:
+    import gi  # noqa: E402
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gio, GLib, Gtk  # noqa: E402
+except (ImportError, ValueError) as exc:
+    _fail("GTK3 の Python バインディングが見つかりません。"
+          "`sudo apt install python3-gi gir1.2-gtk-3.0` でインストールしてください。"
+          f"（{exc}）")
 
 
 class _IBusActivator:
@@ -280,4 +301,11 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    try:
+        code = main(sys.argv)
+    except Exception as exc:  # pylint: disable=broad-except
+        import traceback
+
+        traceback.print_exc()
+        _fail(f"単語登録ダイアログでエラーが発生しました: {exc!r}")
+    sys.exit(code)
