@@ -5,7 +5,7 @@
 /// preedit/commit/candidates back via D-Bus signals.
 use std::sync::{Arc, Mutex};
 
-use log::{debug, info, warn};
+use log::{debug, error, info, warn};
 use zbus::object_server::SignalEmitter;
 use zbus::{interface, zvariant, Connection};
 
@@ -27,6 +27,8 @@ enum DialogOutcome {
     /// Exit 0: the user confirmed. Carries trimmed stdout.
     Accepted(String),
     /// Exit 1 (or zenity's 5 = timeout): the user cancelled / closed it.
+    /// zenity also exits 1 when GTK can't open the display; that case is
+    /// told apart by its stderr and counted as `Failed`.
     Cancelled,
     /// The dialog could not run. Already logged and shown to the user.
     Failed,
@@ -53,17 +55,24 @@ fn run_dialog<S: AsRef<std::ffi::OsStr>>(program: &str, args: &[S]) -> DialogOut
             return DialogOutcome::Failed;
         }
     };
+    let stderr = String::from_utf8_lossy(&out.stderr);
     match out.status.code() {
         Some(0) => DialogOutcome::Accepted(String::from_utf8_lossy(&out.stdout).trim().to_string()),
-        Some(1) => DialogOutcome::Cancelled,
+        Some(1) if !is_display_error(&stderr) => DialogOutcome::Cancelled,
         Some(5) if is_zenity => DialogOutcome::Cancelled,
         code => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
             let message = dialog_failure_message(program, code, &stderr);
             report_dialog_failure(&message, !is_zenity);
             DialogOutcome::Failed
         }
     }
+}
+
+/// True when a GTK dialog's stderr says it could not connect to the
+/// display ("cannot open display: …"). zenity exits 1 in that case, the
+/// same code as Cancel, so the exit code alone can't tell them apart.
+fn is_display_error(stderr: &str) -> bool {
+    stderr.to_ascii_lowercase().contains("open display")
 }
 
 /// Build the user-facing text for a dialog that exited abnormally.
@@ -98,17 +107,27 @@ fn dialog_failure_message(program: &str, code: Option<i32>, stderr: &str) -> Str
 /// Log a dialog failure and show it to the user: a zenity error box when
 /// zenity is usable, else a desktop notification via notify-send. Runs
 /// on the caller's (detached) thread and waits for the notifier so no
-/// zombie is left behind.
+/// zombie is left behind. Logged at error level: the default filter
+/// (no RUST_LOG) keeps only errors, and this line must survive even when
+/// neither notifier works.
 fn report_dialog_failure(message: &str, zenity_usable: bool) {
-    warn!("Bonolith: dialog failed: {}", message.replace('\n', " "));
+    error!("Bonolith: dialog failed: {}", message.replace('\n', " "));
     if zenity_usable {
         let shown = std::process::Command::new("zenity")
             .args(["--error", "--title=Bonolith", "--no-markup"])
             .arg(format!("--text={}", message))
-            .status();
-        // 0 = OK, 1 = closed; anything else means zenity itself failed.
-        if matches!(shown.map(|s| s.code()), Ok(Some(0 | 1))) {
-            return;
+            .output();
+        // 0 = OK, 1 = closed — unless the 1 came from a display error,
+        // which means the box never appeared.
+        if let Ok(out) = shown {
+            let shown_ok = match out.status.code() {
+                Some(0) => true,
+                Some(1) => !is_display_error(&String::from_utf8_lossy(&out.stderr)),
+                _ => false,
+            };
+            if shown_ok {
+                return;
+            }
         }
     }
     let notified = std::process::Command::new("notify-send")
@@ -116,7 +135,7 @@ fn report_dialog_failure(message: &str, zenity_usable: bool) {
         .arg(message)
         .status();
     if !matches!(notified, Ok(s) if s.success()) {
-        warn!("Bonolith: could not show the error (neither zenity nor notify-send worked)");
+        error!("Bonolith: could not show the error (neither zenity nor notify-send worked)");
     }
 }
 
@@ -1498,7 +1517,16 @@ mod tests {
         }
     }
 
-    use super::{dialog_failure_message, run_dialog, DialogOutcome, WORD_REGISTER_SCRIPT};
+    use super::{
+        dialog_failure_message, is_display_error, run_dialog, DialogOutcome, WORD_REGISTER_SCRIPT,
+    };
+
+    #[test]
+    fn display_error_is_detected_but_plain_cancel_is_not() {
+        assert!(is_display_error("(zenity:42): Gtk-WARNING **: cannot open display: :0\n"));
+        assert!(!is_display_error(""));
+        assert!(!is_display_error("Gtk-Message: GtkDialog mapped without a transient parent\n"));
+    }
 
     #[test]
     fn run_dialog_accepts_exit_zero_with_trimmed_stdout() {

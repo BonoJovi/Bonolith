@@ -100,10 +100,10 @@ Bonolith/
 
 - [Rust](https://rustup.rs/)（最新 stable）
 - Linux + IBus または Fcitx5
-- 辞書登録 / 管理 / エクスポート / インポートのダイアログ: `sudo apt install python3-gi gir1.2-gtk-3.0 zenity`
+- 辞書登録 / 管理 / エクスポート / インポートのダイアログ: `sudo apt install python3-gi gir1.2-gtk-3.0 zenity libnotify-bin`
   - 単語登録・編集は GTK3（python3-gi）、それ以外は zenity を使います
   - Fcitx5 版は Wayland セッションでも `GDK_BACKEND=x11` で XWayland 経由で起動します
-  - 依存パッケージやダイアログのスクリプトが欠けているときは、メニュー選択時にエラーで原因と対処法を表示します（zenity が無い場合は `notify-send` のデスクトップ通知とログ）
+  - 依存パッケージやダイアログのスクリプトが欠けているときは、メニュー選択時にエラーで原因と対処法を表示します（zenity が無い場合は `notify-send`（libnotify-bin）のデスクトップ通知。どちらも無いときはログのみ）
 - LLM 用（オプション）: llama-server + Qwen2.5-1.5B Q4 モデル（約 1.1GB）
 
 > **辞書はリポジトリに同梱済み**です。組み込み辞書 (`builtin_dict.rs`) は生成済みのものがチェックインされているため、ビルドに IPADIC のインストールは不要です（辞書を自前で再生成する場合のみ必要 → [辞書の再生成](#辞書の再生成メンテナ向け任意)）。

@@ -7,6 +7,7 @@
 #include <ctime>
 #include <thread>
 
+#include <cctype>
 #include <cstring>
 
 #include <errno.h>
@@ -475,6 +476,15 @@ static ProcessResult runProcess(
 static const char *const kWordRegisterScript =
     "/usr/share/bonolith/scripts/bonolith_word_register.py";
 
+/// True when a GTK dialog's stderr says it could not connect to the
+/// display ("cannot open display: …"). zenity exits 1 in that case, the
+/// same code as Cancel, so the exit code alone can't tell them apart.
+static bool isDisplayError(const std::string &err) {
+    std::string lower = err;
+    for (auto &c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return lower.find("open display") != std::string::npos;
+}
+
 /// Log a dialog failure and show it to the user: a zenity error box when
 /// zenity is usable, else a desktop notification via notify-send. Never
 /// goes through runZenity, so a broken zenity can't recurse into here.
@@ -483,8 +493,11 @@ static void reportDialogFailure(const std::string &message, bool zenityUsable) {
     if (zenityUsable) {
         auto shown = runProcess("zenity", {"--error", "--title=Bonolith",
                                            "--no-markup", "--text=" + message});
-        // 0 = OK, 1 = closed; anything else means zenity itself failed.
-        if (shown.spawned && (shown.exitCode == 0 || shown.exitCode == 1))
+        // 0 = OK, 1 = closed — unless the 1 came from a display error,
+        // which means the box never appeared.
+        if (shown.spawned &&
+            (shown.exitCode == 0 ||
+             (shown.exitCode == 1 && !isDisplayError(shown.err))))
             return;
     }
     auto notified = runProcess("notify-send", {"--app-name=Bonolith",
@@ -514,7 +527,8 @@ static std::string lastStderrLine(const std::string &err) {
 
 /// Classify a finished dialog run. Returns true when the user confirmed
 /// (exit 0). Cancel (exit 1, or zenity's 5 = timeout) returns false
-/// quietly; spawn failures and any other exit are reported to the user
+/// quietly — except an exit 1 whose stderr shows GTK could not open the
+/// display, which is a failure; spawn failures and any other exit are reported to the user
 /// instead of being swallowed — a missing zenity / python3-gi / dialog
 /// script used to make the menu click look like it did nothing.
 static bool dialogAccepted(const std::string &program, const ProcessResult &r) {
@@ -532,7 +546,9 @@ static bool dialogAccepted(const std::string &program, const ProcessResult &r) {
         return false;
     }
     if (r.exitCode == 0) return true;
-    if (r.exitCode == 1 || (isZenity && r.exitCode == 5)) return false;
+    if ((r.exitCode == 1 && !isDisplayError(r.err)) ||
+        (isZenity && r.exitCode == 5))
+        return false;
 
     std::string message;
     if (r.err.find("can't open file") != std::string::npos &&
