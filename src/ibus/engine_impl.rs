@@ -19,6 +19,107 @@ use super::config::{CompiledToggleKey, BonolithConfig};
 use super::factory::ForceEnable;
 use super::keymap::*;
 
+/// Path of the GTK register / edit dialog installed by `scripts/install.sh`.
+const WORD_REGISTER_SCRIPT: &str = "/usr/share/bonolith/scripts/bonolith_word_register.py";
+
+/// How a dialog subprocess (zenity or the GTK register dialog) ended.
+enum DialogOutcome {
+    /// Exit 0: the user confirmed. Carries trimmed stdout.
+    Accepted(String),
+    /// Exit 1 (or zenity's 5 = timeout): the user cancelled / closed it.
+    Cancelled,
+    /// The dialog could not run. Already logged and shown to the user.
+    Failed,
+}
+
+/// Run a dialog helper to completion and classify the result. Spawn
+/// errors and unexpected exit codes are reported via
+/// [`report_dialog_failure`] instead of being swallowed — a missing
+/// zenity / python3-gi / dialog script used to make the menu click look
+/// like it did nothing.
+fn run_dialog<S: AsRef<std::ffi::OsStr>>(program: &str, args: &[S]) -> DialogOutcome {
+    let is_zenity = program == "zenity";
+    let out = match std::process::Command::new(program).args(args).output() {
+        Ok(out) => out,
+        Err(e) => {
+            let message = if is_zenity && e.kind() == std::io::ErrorKind::NotFound {
+                "ダイアログ表示用の zenity が見つかりません。\n\
+                 `sudo apt install zenity` でインストールしてください。"
+                    .to_string()
+            } else {
+                format!("{} を起動できませんでした: {}", program, e)
+            };
+            report_dialog_failure(&message, !is_zenity);
+            return DialogOutcome::Failed;
+        }
+    };
+    match out.status.code() {
+        Some(0) => DialogOutcome::Accepted(String::from_utf8_lossy(&out.stdout).trim().to_string()),
+        Some(1) => DialogOutcome::Cancelled,
+        Some(5) if is_zenity => DialogOutcome::Cancelled,
+        code => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let message = dialog_failure_message(program, code, &stderr);
+            report_dialog_failure(&message, !is_zenity);
+            DialogOutcome::Failed
+        }
+    }
+}
+
+/// Build the user-facing text for a dialog that exited abnormally.
+fn dialog_failure_message(program: &str, code: Option<i32>, stderr: &str) -> String {
+    if stderr.contains("can't open file") && stderr.contains(WORD_REGISTER_SCRIPT) {
+        return format!(
+            "単語登録ダイアログのスクリプトがインストールされていません。\n\
+             ({})\nリポジトリで `./scripts/install.sh` を再実行してください。",
+            WORD_REGISTER_SCRIPT
+        );
+    }
+    let status = match code {
+        Some(c) => format!("終了コード {}", c),
+        None => "シグナルで終了".to_string(),
+    };
+    let detail: String = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(300)
+        .collect();
+    if detail.is_empty() {
+        format!("ダイアログ ({}) の起動に失敗しました（{}）。", program, status)
+    } else {
+        format!("ダイアログ ({}) の起動に失敗しました（{}）。\n{}", program, status, detail)
+    }
+}
+
+/// Log a dialog failure and show it to the user: a zenity error box when
+/// zenity is usable, else a desktop notification via notify-send. Runs
+/// on the caller's (detached) thread and waits for the notifier so no
+/// zombie is left behind.
+fn report_dialog_failure(message: &str, zenity_usable: bool) {
+    warn!("Bonolith: dialog failed: {}", message.replace('\n', " "));
+    if zenity_usable {
+        let shown = std::process::Command::new("zenity")
+            .args(["--error", "--title=Bonolith", "--no-markup"])
+            .arg(format!("--text={}", message))
+            .status();
+        // 0 = OK, 1 = closed; anything else means zenity itself failed.
+        if matches!(shown.map(|s| s.code()), Ok(Some(0 | 1))) {
+            return;
+        }
+    }
+    let notified = std::process::Command::new("notify-send")
+        .args(["--app-name=Bonolith", "--urgency=critical", "Bonolith"])
+        .arg(message)
+        .status();
+    if !matches!(notified, Ok(s) if s.success()) {
+        warn!("Bonolith: could not show the error (neither zenity nor notify-send worked)");
+    }
+}
+
 /// IBus Engine state
 pub struct BonolithEngine {
     /// Arc so a detached background task (LLM rerank refresh) can hold a clone
@@ -978,16 +1079,14 @@ impl BonolithEngine {
 
     /// Run dictionary export via zenity file dialog.
     fn run_dict_export() {
-        let output = std::process::Command::new("zenity")
-            .args(["--file-selection", "--save", "--confirm-overwrite",
-                   "--title=Bonolith: 辞書エクスポート",
-                   "--file-filter=JSON files (*.json) | *.json",
-                   "--filename=bonolith_dict.json"])
-            .output();
+        let output = run_dialog("zenity",
+            &["--file-selection", "--save", "--confirm-overwrite",
+              "--title=Bonolith: 辞書エクスポート",
+              "--file-filter=JSON files (*.json) | *.json",
+              "--filename=bonolith_dict.json"]);
 
         match output {
-            Ok(out) if out.status.success() => {
-                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            DialogOutcome::Accepted(path) => {
                 if path.is_empty() {
                     return;
                 }
@@ -1015,21 +1114,19 @@ impl BonolithEngine {
                     }
                 }
             }
-            _ => { /* user cancelled or zenity not available */ }
+            _ => { /* cancelled, or failure already reported */ }
         }
     }
 
     /// Run dictionary import via zenity file dialog.
     fn run_dict_import() {
-        let output = std::process::Command::new("zenity")
-            .args(["--file-selection",
-                   "--title=Bonolith: 辞書インポート",
-                   "--file-filter=JSON files (*.json) | *.json"])
-            .output();
+        let output = run_dialog("zenity",
+            &["--file-selection",
+              "--title=Bonolith: 辞書インポート",
+              "--file-filter=JSON files (*.json) | *.json"]);
 
         match output {
-            Ok(out) if out.status.success() => {
-                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            DialogOutcome::Accepted(path) => {
                 if path.is_empty() {
                     return;
                 }
@@ -1061,7 +1158,7 @@ impl BonolithEngine {
                     }
                 }
             }
-            _ => { /* user cancelled or zenity not available */ }
+            _ => { /* cancelled, or failure already reported */ }
         }
     }
 
@@ -1073,16 +1170,10 @@ impl BonolithEngine {
         // No GDK_BACKEND override: the dialog turns the IME on via the
         // org.bonolith.Control session-bus call (engine-side, backend-agnostic),
         // so it runs as a native client and works on Wayland and X11 alike.
-        let output = std::process::Command::new("/usr/bin/python3")
-            .args([
-                "/usr/share/bonolith/scripts/bonolith_word_register.py",
-                "ibus",
-            ])
-            .output();
+        let output = run_dialog("/usr/bin/python3", &[WORD_REGISTER_SCRIPT, "ibus"]);
 
         match output {
-            Ok(out) if out.status.success() => {
-                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            DialogOutcome::Accepted(text) => {
                 // Split on the FIRST '|' only so a surface carrying a
                 // literal '|' (e.g. "a|b") is preserved verbatim. The
                 // prior `split('|').collect()[1]` dropped everything
@@ -1146,23 +1237,22 @@ impl BonolithEngine {
                            &format!("--text=登録しました: {} → {}", reading, surface)])
                     .spawn();
             }
-            _ => { /* user cancelled or zenity not available */ }
+            _ => { /* cancelled, or failure already reported */ }
         }
     }
 
     /// Clear all user learning history after zenity confirmation.
     fn run_clear_learning(shared: std::sync::Arc<SharedCore>) {
-        let confirmed = std::process::Command::new("zenity")
-            .args([
+        let confirmed = matches!(
+            run_dialog("zenity", &[
                 "--question",
                 "--title=Bonolith 学習履歴クリア",
                 "--text=変換の学習履歴をすべて消去します。\nこの操作は元に戻せません。よろしいですか？",
                 "--ok-label=クリア",
                 "--cancel-label=キャンセル",
-            ])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+            ]),
+            DialogOutcome::Accepted(_)
+        );
 
         if !confirmed {
             return;
@@ -1200,10 +1290,10 @@ impl BonolithEngine {
         };
 
         if user_entries.is_empty() {
-            let _ = std::process::Command::new("zenity")
-                .args(["--info", "--title=Bonolith",
-                       "--text=ユーザー辞書にエントリがありません"])
-                .spawn();
+            // Through run_dialog so a missing zenity is reported, not
+            // swallowed (this is the first dialog of the menu action).
+            let _ = run_dialog("zenity", &["--info", "--title=Bonolith",
+                                           "--text=ユーザー辞書にエントリがありません"]);
             return;
         }
 
@@ -1235,13 +1325,8 @@ impl BonolithEngine {
             args.push(entry.surface.clone());
         }
 
-        let output = std::process::Command::new("zenity")
-            .args(&args)
-            .output();
-
-        let idx: usize = match output {
-            Ok(out) if out.status.success() => {
-                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let idx: usize = match run_dialog("zenity", &args) {
+            DialogOutcome::Accepted(stdout) => {
                 // zenity --list emits the selected value twice, pipe-joined
                 // ("3|3"), when the user double-clicks a row — the most
                 // natural gesture for picking from a list. Taking the
@@ -1327,21 +1412,15 @@ impl BonolithEngine {
     /// current reading and surface so 単語 stays 日本語ON after Tab.
     /// Applies the change to LIVE entries by identity — see [17].
     fn edit_user_entry(old_reading: String, old_surface: String) {
-        let output = std::process::Command::new("/usr/bin/python3")
-            .args([
-                "/usr/share/bonolith/scripts/bonolith_word_register.py",
-                "ibus",
-                "--mode", "edit",
-                "--reading", &old_reading,
-                "--surface", &old_surface,
-            ])
-            .output();
+        let output = run_dialog("/usr/bin/python3", &[
+            WORD_REGISTER_SCRIPT,
+            "ibus",
+            "--mode", "edit",
+            "--reading", &old_reading,
+            "--surface", &old_surface,
+        ]);
 
-        let out = match output {
-            Ok(o) if o.status.success() => o,
-            _ => return,
-        };
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let DialogOutcome::Accepted(text) = output else { return; };
         // First '|' only — see the register-path comment above for
         // rationale (bug [5]).
         let Some(sep) = text.find('|') else { return; };
@@ -1417,5 +1496,39 @@ mod tests {
         for k in [0x20u32, 0x30, 0x39, 0x40, 0x5B, 0x60, 0x7B, 0xFF0D, 0xFF1B] {
             assert_eq!(unshift_letter(k), k, "keyval 0x{k:04X} should not be folded");
         }
+    }
+
+    use super::{dialog_failure_message, run_dialog, DialogOutcome, WORD_REGISTER_SCRIPT};
+
+    #[test]
+    fn run_dialog_accepts_exit_zero_with_trimmed_stdout() {
+        match run_dialog("sh", &["-c", "printf 'よみ|単語\\n'"]) {
+            DialogOutcome::Accepted(out) => assert_eq!(out, "よみ|単語"),
+            _ => panic!("exit 0 must be Accepted"),
+        }
+    }
+
+    #[test]
+    fn run_dialog_treats_exit_one_as_cancel() {
+        assert!(matches!(run_dialog("sh", &["-c", "exit 1"]), DialogOutcome::Cancelled));
+    }
+
+    #[test]
+    fn failure_message_points_to_install_script_when_dialog_missing() {
+        let stderr = format!(
+            "/usr/bin/python3: can't open file '{}': [Errno 2] No such file or directory\n",
+            WORD_REGISTER_SCRIPT
+        );
+        let msg = dialog_failure_message("/usr/bin/python3", Some(2), &stderr);
+        assert!(msg.contains("./scripts/install.sh"), "{msg}");
+    }
+
+    #[test]
+    fn failure_message_shows_last_stderr_line() {
+        let stderr = "Gtk-WARNING: noise\nGTK3 の Python バインディングが見つかりません。\n\n";
+        let msg = dialog_failure_message("/usr/bin/python3", Some(3), stderr);
+        assert!(msg.contains("終了コード 3"), "{msg}");
+        assert!(msg.ends_with("GTK3 の Python バインディングが見つかりません。"), "{msg}");
+        assert!(!msg.contains("noise"), "{msg}");
     }
 }
