@@ -7,12 +7,17 @@
 #include <ctime>
 #include <thread>
 
+#include <cctype>
+#include <cstring>
+
 #include <errno.h>
+#include <poll.h>
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <fcitx-utils/log.h>
 #include <fcitx-utils/utf8.h>
 #include <fcitx/candidatelist.h>
 #include <fcitx/inputpanel.h>
@@ -324,11 +329,12 @@ void BonolithEngine::reset(const fcitx::InputMethodEntry & /*entry*/,
 // ── Dictionary management (zenity dialogs) ─────────────────────────────
 
 /// Helper: spawn `path` with the given argv (path is argv[0] verbatim, plus
-/// each `extra_args` element), read its stdout, and return the stdout as a
-/// string with any trailing newline trimmed. Returns empty string on
-/// spawn failure or non-zero exit. `env_overrides` prepends `KEY=VALUE`
-/// pairs onto the child's environment (later duplicates on the same key
-/// are ignored per POSIX).
+/// each `extra_args` element), capture its stdout (trailing newlines
+/// trimmed) and stderr, and report how it ended — spawn failure, exit
+/// code, or signal — so callers can tell a cancelled dialog from one
+/// that never ran. `env_overrides` prepends `KEY=VALUE` pairs onto the
+/// child's environment (later duplicates on the same key are ignored per
+/// POSIX).
 ///
 /// Uses posix_spawn + pipe instead of popen("sh -c …") so there is no
 /// shell in the loop: entries carrying any characters — apostrophes,
@@ -339,11 +345,20 @@ void BonolithEngine::reset(const fcitx::InputMethodEntry & /*entry*/,
 /// (Fable-5 review 2026-08-31) and Devin PR #7 [R2-6]: the previous
 /// popen path burst the 128 KiB shell-arg cap once quoted, so entries
 /// with many apostrophes silently killed the dialog.
-static std::string runProcessCaptureStdout(
+struct ProcessResult {
+    bool spawned = false;   // posix_spawnp succeeded
+    int spawnError = 0;     // errno-style code when !spawned
+    int exitCode = -1;      // exit status, or -1 if killed by a signal
+    std::string out;        // stdout, trailing newlines trimmed
+    std::string err;        // stderr
+};
+
+static ProcessResult runProcess(
     const std::string &path,
     const std::vector<std::string> &extra_args,
     const std::vector<std::string> &env_overrides = {})
 {
+    ProcessResult res;
     // O_CLOEXEC on both pipe fds is essential: fcitx5's dictionary
     // menu actions run on detached threads, so two dialogs can be
     // spawning concurrently. Without close-on-exec, the second
@@ -355,8 +370,18 @@ static std::string runProcessCaptureStdout(
     // unrelated concurrent spawns from picking it up (Devin PR #7
     // [R3-9]). posix_spawn_file_actions_adddup2 clears CLOEXEC on
     // the duplicated stdout fd, so the child's stdout still works.
-    int pipefd[2];
-    if (pipe2(pipefd, O_CLOEXEC) != 0) return "";
+    int outfd[2];
+    int errfd[2];
+    if (pipe2(outfd, O_CLOEXEC) != 0) {
+        res.spawnError = errno;
+        return res;
+    }
+    if (pipe2(errfd, O_CLOEXEC) != 0) {
+        res.spawnError = errno;
+        close(outfd[0]);
+        close(outfd[1]);
+        return res;
+    }
 
     // Build argv: [path, extra_args..., NULL]. Each entry is passed as a
     // literal byte string; the child sees exactly what we put here, with
@@ -371,9 +396,12 @@ static std::string runProcessCaptureStdout(
 
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addclose(&actions, pipefd[0]);
-    posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
-    posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+    posix_spawn_file_actions_addclose(&actions, outfd[0]);
+    posix_spawn_file_actions_addclose(&actions, errfd[0]);
+    posix_spawn_file_actions_adddup2(&actions, outfd[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, errfd[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&actions, outfd[1]);
+    posix_spawn_file_actions_addclose(&actions, errfd[1]);
 
     // Build envp: env_overrides first (so posix_spawn's search stops at
     // the override), then the parent env passthrough.
@@ -392,39 +420,162 @@ static std::string runProcessCaptureStdout(
     int rc = posix_spawnp(&pid, path.c_str(), &actions, nullptr,
                           argv.data(), child_env);
     posix_spawn_file_actions_destroy(&actions);
-    close(pipefd[1]);
+    close(outfd[1]);
+    close(errfd[1]);
 
     if (rc != 0) {
-        close(pipefd[0]);
-        return "";
+        close(outfd[0]);
+        close(errfd[0]);
+        res.spawnError = rc;
+        return res;
     }
+    res.spawned = true;
 
-    std::string result;
+    // Drain stdout and stderr together with poll() so a chatty stderr
+    // (GTK warnings) can't fill its pipe and stall the child while we
+    // block on stdout.
+    struct pollfd fds[2] = {{outfd[0], POLLIN, 0}, {errfd[0], POLLIN, 0}};
+    std::string *sinks[2] = {&res.out, &res.err};
+    int open_fds = 2;
     char buf[512];
-    for (;;) {
-        ssize_t n = read(pipefd[0], buf, sizeof(buf));
-        if (n < 0) {
+    while (open_fds > 0) {
+        if (poll(fds, 2, -1) < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (n == 0) break;
-        result.append(buf, n);
+        for (int i = 0; i < 2; ++i) {
+            if (fds[i].fd < 0 || !(fds[i].revents & (POLLIN | POLLHUP | POLLERR)))
+                continue;
+            ssize_t n = read(fds[i].fd, buf, sizeof(buf));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                close(fds[i].fd);
+                fds[i].fd = -1;  // poll ignores negative fds
+                --open_fds;
+                continue;
+            }
+            sinks[i]->append(buf, n);
+        }
     }
-    close(pipefd[0]);
+    for (auto &f : fds) {
+        if (f.fd >= 0) close(f.fd);
+    }
 
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) break;
     }
-    // Non-zero exit (including "user cancelled" from zenity) collapses
-    // to an empty result — callers use empty-string as their cancel /
-    // failure signal.
-    bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-    if (!ok) return "";
+    res.exitCode = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 
-    while (!result.empty() && (result.back() == '\n' || result.back() == '\r'))
-        result.pop_back();
-    return result;
+    while (!res.out.empty() && (res.out.back() == '\n' || res.out.back() == '\r'))
+        res.out.pop_back();
+    return res;
+}
+
+/// Path of the GTK register / edit dialog installed by scripts/install.sh.
+static const char *const kWordRegisterScript =
+    "/usr/share/bonolith/scripts/bonolith_word_register.py";
+
+/// True when a GTK dialog's stderr says it could not connect to the
+/// display ("cannot open display: …"). zenity exits 1 in that case, the
+/// same code as Cancel, so the exit code alone can't tell them apart.
+static bool isDisplayError(const std::string &err) {
+    std::string lower = err;
+    for (auto &c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return lower.find("open display") != std::string::npos;
+}
+
+/// Log a dialog failure and show it to the user: a zenity error box when
+/// zenity is usable, else a desktop notification via notify-send. Never
+/// goes through runZenity, so a broken zenity can't recurse into here.
+static void reportDialogFailure(const std::string &message, bool zenityUsable) {
+    FCITX_WARN() << "Bonolith: dialog failed: " << message;
+    if (zenityUsable) {
+        auto shown = runProcess("zenity", {"--error", "--title=Bonolith",
+                                           "--no-markup", "--text=" + message});
+        // 0 = OK, 1 = closed — unless the 1 came from a display error,
+        // which means the box never appeared.
+        if (shown.spawned &&
+            (shown.exitCode == 0 ||
+             (shown.exitCode == 1 && !isDisplayError(shown.err))))
+            return;
+    }
+    auto notified = runProcess("notify-send", {"--app-name=Bonolith",
+                                               "--urgency=critical",
+                                               "Bonolith", message});
+    if (!notified.spawned || notified.exitCode != 0) {
+        FCITX_WARN() << "Bonolith: could not show the error "
+                        "(neither zenity nor notify-send worked)";
+    }
+}
+
+/// Last non-empty stderr line, cut to ~300 bytes on a UTF-8 boundary.
+static std::string lastStderrLine(const std::string &err) {
+    size_t end = err.find_last_not_of(" \t\r\n");
+    if (end == std::string::npos) return "";
+    size_t start = err.rfind('\n', end);
+    start = (start == std::string::npos) ? 0 : start + 1;
+    std::string line = err.substr(start, end - start + 1);
+    if (line.size() > 300) {
+        size_t cut = 300;
+        while (cut > 0 && (static_cast<unsigned char>(line[cut]) & 0xC0) == 0x80)
+            --cut;
+        line.resize(cut);
+    }
+    return line;
+}
+
+/// Classify a finished dialog run. Returns true when the user confirmed
+/// (exit 0). Cancel (exit 1, or zenity's 5 = timeout) returns false
+/// quietly — except an exit 1 whose stderr shows GTK could not open the
+/// display, which is a failure; spawn failures and any other exit are reported to the user
+/// instead of being swallowed — a missing zenity / python3-gi / dialog
+/// script used to make the menu click look like it did nothing.
+static bool dialogAccepted(const std::string &program, const ProcessResult &r) {
+    bool isZenity = program == "zenity";
+    if (!r.spawned) {
+        std::string message;
+        if (isZenity && r.spawnError == ENOENT) {
+            message = "ダイアログ表示用の zenity が見つかりません。\n"
+                      "`sudo apt install zenity` でインストールしてください。";
+        } else {
+            message = program + " を起動できませんでした: " +
+                      std::strerror(r.spawnError);
+        }
+        reportDialogFailure(message, !isZenity);
+        return false;
+    }
+    if (r.exitCode == 0) return true;
+    if ((r.exitCode == 1 && !isDisplayError(r.err)) ||
+        (isZenity && r.exitCode == 5))
+        return false;
+
+    std::string message;
+    if (r.err.find("can't open file") != std::string::npos &&
+        r.err.find(kWordRegisterScript) != std::string::npos) {
+        message = std::string("単語登録ダイアログのスクリプトがインストールされていません。\n(") +
+                  kWordRegisterScript +
+                  ")\nリポジトリで `./scripts/install.sh` を再実行してください。";
+    } else {
+        std::string status = r.exitCode >= 0
+            ? "終了コード " + std::to_string(r.exitCode)
+            : std::string("シグナルで終了");
+        message = "ダイアログ (" + program + ") の起動に失敗しました（" + status + "）。";
+        std::string detail = lastStderrLine(r.err);
+        if (!detail.empty()) message += "\n" + detail;
+    }
+    reportDialogFailure(message, !isZenity);
+    return false;
+}
+
+/// Run the GTK register / edit dialog and return its stdout on OK, or an
+/// empty string on cancel / failure (failures already reported).
+static std::string runWordDialog(const std::vector<std::string> &args,
+                                 const std::vector<std::string> &env) {
+    std::vector<std::string> argv = {kWordRegisterScript};
+    argv.insert(argv.end(), args.begin(), args.end());
+    auto r = runProcess("/usr/bin/python3", argv, env);
+    return dialogAccepted("/usr/bin/python3", r) ? r.out : "";
 }
 
 /// GTK_IM_MODULE value for the GTK dialogs: fcitx first, then whatever
@@ -443,36 +594,19 @@ static std::string dialogGtkImModuleEnv() {
     return "GTK_IM_MODULE=" + value;
 }
 
-/// Helper: run zenity with `args`. See runProcessCaptureStdout for the
-/// shell-free spawn contract.
+/// Helper: run zenity with `args` and return its stdout on OK, or an
+/// empty string on cancel / failure (failures are reported to the user).
+/// See runProcess for the shell-free spawn contract.
 static std::string runZenity(const std::vector<std::string> &args) {
-    return runProcessCaptureStdout("zenity", args);
+    auto r = runProcess("zenity", args);
+    return dialogAccepted("zenity", r) ? r.out : "";
 }
 
-/// Helper: run a command and return true on exit-0. Used for the
-/// delete-confirmation path where we want the boolean, not the stdout.
-static bool runProcessCheckExit(
-    const std::string &path,
-    const std::vector<std::string> &extra_args)
-{
-    std::vector<char *> argv;
-    argv.reserve(extra_args.size() + 2);
-    argv.push_back(const_cast<char *>(path.c_str()));
-    for (const auto &a : extra_args) {
-        argv.push_back(const_cast<char *>(a.c_str()));
-    }
-    argv.push_back(nullptr);
-
-    pid_t pid = 0;
-    int rc = posix_spawnp(&pid, path.c_str(), nullptr, nullptr,
-                          argv.data(), environ);
-    if (rc != 0) return false;
-
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) break;
-    }
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+/// Helper: run a zenity question and return true when the user chose OK.
+/// Used for the confirmation paths where we want the boolean, not the
+/// stdout; a missing zenity is reported rather than read as "No".
+static bool runZenityConfirm(const std::vector<std::string> &args) {
+    return dialogAccepted("zenity", runProcess("zenity", args));
 }
 
 void BonolithEngine::runWordRegister() {
@@ -483,10 +617,8 @@ void BonolithEngine::runWordRegister() {
     // required alongside it (the parent's value is kept as a fallback): desktops that don't export GTK_IM_MODULE (e.g. COSMIC
     // on Pop!_OS 26.04) leave GTK3-on-X11 to pick im-xim by locale, which
     // with no XMODIFIERS connects to nothing — the dialog then has no IME.
-    std::string result = runProcessCaptureStdout(
-        "/usr/bin/python3",
-        {"/usr/share/bonolith/scripts/bonolith_word_register.py", "fcitx5"},
-        {"GDK_BACKEND=x11", dialogGtkImModuleEnv()});
+    std::string result = runWordDialog(
+        {"fcitx5"}, {"GDK_BACKEND=x11", dialogGtkImModuleEnv()});
     if (result.empty()) return;
 
     auto sep = result.find('|');
@@ -598,12 +730,12 @@ void BonolithEngine::runManageDict() {
 
     if (action == "削除") {
         // zenity --question returns exit code 0 for OK, non-0 for
-        // cancel. Go through runProcessCheckExit — same shell-free
+        // cancel. Go through runZenityConfirm — same shell-free
         // spawn as the rest, so an apostrophe in the confirmation
         // text no longer breaks the dialog and there is nothing to
         // shell-inject through a hostile registered word.
         std::string textArg = "--text=「" + selReading + "」→「" + selSurface + "」を削除しますか？";
-        if (runProcessCheckExit("zenity",
+        if (runZenityConfirm(
                                 {"--question",
                                  "--title=Bonolith: 削除の確認",
                                  textArg})) {
@@ -622,10 +754,8 @@ void BonolithEngine::runManageDict() {
         // GDK_BACKEND=x11 forces XWayland on Wayland so the D-Bus
         // activate reaches fcitx5-remote; GTK_IM_MODULE=fcitx pins the IM
         // module (see runWordRegister).
-        std::string result = runProcessCaptureStdout(
-            "/usr/bin/python3",
-            {"/usr/share/bonolith/scripts/bonolith_word_register.py",
-             "fcitx5", "--mode", "edit",
+        std::string result = runWordDialog(
+            {"fcitx5", "--mode", "edit",
              "--reading", selReading,
              "--surface", selSurface},
             {"GDK_BACKEND=x11", dialogGtkImModuleEnv()});
@@ -692,9 +822,9 @@ void BonolithEngine::runImportDict() {
 
 void BonolithEngine::runClearLearning() {
     // zenity --question returns exit code 0 for OK, non-0 for cancel.
-    // runProcessCheckExit is the shell-free equivalent of the old
+    // runZenityConfirm is the shell-free equivalent of the old
     // system() call (Devin PR #7 [R2-6]).
-    if (!runProcessCheckExit("zenity",
+    if (!runZenityConfirm(
                              {"--question",
                               "--title=Bonolith 学習履歴クリア",
                               "--text=変換の学習履歴をすべて消去します。\n"
