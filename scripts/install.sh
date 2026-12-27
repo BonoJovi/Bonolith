@@ -230,12 +230,28 @@ fi
 # terminal. setsid -f starts a new session with no controlling TTY;
 # redirecting all three fds keeps the daemon from touching the parent
 # terminal's termios state.
+#
+# When systemd-cat is available the daemons' stdout/stderr go to the user
+# journal instead of /dev/null, so engine warnings (e.g. a dictionary
+# dialog that failed to start) stay visible via `journalctl --user`.
+# systemd-cat execs the daemon with its fds wired to journald, so it is
+# still detached from this terminal.
+run_detached_daemon() {
+    local tag="$1"
+    shift
+    if command -v systemd-cat >/dev/null 2>&1 && [ -S /run/systemd/journal/stdout ]; then
+        setsid -f systemd-cat -t "$tag" "$@" </dev/null >/dev/null 2>&1 || true
+    else
+        setsid -f "$@" </dev/null >/dev/null 2>&1 || true
+    fi
+}
+
 if [ "$IBUS_WAS_RUNNING" -eq 1 ] || { [ "$FCITX5_WAS_RUNNING" -eq 0 ] && [ "$IBUS_WAS_RUNNING" -eq 0 ]; }; then
-    setsid -f ibus-daemon -drx </dev/null >/dev/null 2>&1 || true
+    run_detached_daemon ibus-daemon ibus-daemon -drx
 fi
 
 if [ "$FCITX5_WAS_RUNNING" -eq 1 ]; then
-    setsid -f fcitx5 -d </dev/null >/dev/null 2>&1 || true
+    run_detached_daemon fcitx5 fcitx5 -d
 fi
 
 # Safety net for the GNOME input-source prune: if Bonolith was a configured
@@ -265,6 +281,22 @@ echo ""
 echo "Verify:"
 echo "  bonolith llm status                              # LLM service active/enabled"
 echo "  bonolith export /tmp/bonolith-test.json              # should report user entries"
+
+# Warn about missing runtime dependencies of the dictionary dialogs
+# (単語登録 / 辞書管理 / エクスポート / インポート). Without them the menu
+# items can only report the problem, not open. Checked, not installed:
+# the install script does not touch the package manager.
+missing_pkgs=()
+command -v zenity >/dev/null 2>&1 || missing_pkgs+=(zenity)
+if ! /usr/bin/python3 -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk' >/dev/null 2>&1; then
+    missing_pkgs+=(python3-gi gir1.2-gtk-3.0)
+fi
+command -v notify-send >/dev/null 2>&1 || missing_pkgs+=(libnotify-bin)
+if [ "${#missing_pkgs[@]}" -gt 0 ]; then
+    echo ""
+    echo "Warning: the dictionary dialogs need packages that are not installed:"
+    echo "    sudo apt install ${missing_pkgs[*]}"
+fi
 
 # Warn if `bonolith` on PATH resolves to something other than the symlink
 # we just installed. A stale ~/.local/bin/bonolith (or /usr/local/bin/bonolith)
