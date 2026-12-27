@@ -306,9 +306,10 @@ void BonolithEngine::keyEvent(const fcitx::InputMethodEntry & /*entry*/,
 void BonolithEngine::activate(const fcitx::InputMethodEntry & /*entry*/,
                           fcitx::InputContextEvent &event) {
     auto *ic = event.inputContext();
-    // Use AfterInputMethod so the menu persists even when IME is deactivated
-    // (InputMethod group is auto-cleared on deactivate)
-    ic->statusArea().addAction(fcitx::StatusGroup::AfterInputMethod, &menuAction_);
+    // Use the InputMethod group so the menu is shown only while Bonolith is the
+    // selected input method: fcitx5 clears this group right before activating
+    // any engine, so it has to be added again on every activate().
+    ic->statusArea().addAction(fcitx::StatusGroup::InputMethod, &menuAction_);
 }
 
 void BonolithEngine::deactivate(const fcitx::InputMethodEntry & /*entry*/,
