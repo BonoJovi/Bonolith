@@ -9,12 +9,14 @@ use log::{debug, error, info, warn};
 use zbus::object_server::SignalEmitter;
 use zbus::{interface, zvariant, Connection};
 
-use bonolith::core::dictionary::{Dictionary, DictionaryEntry, PartOfSpeech};
+use bonolith::core::dictionary::{Dictionary, DictionaryEntry};
 use bonolith::engine::dispatch::{
     dispatch_key, DisplayUpdate, KeyEvent, KeyOutcome, ReleaseTracker,
 };
 use bonolith::engine::{ConversionEngine, ConversionState, SharedCore};
+use bonolith::sync::{MutexRecover, RwLockRecover};
 
+use super::dbus_failed;
 use super::config::{CompiledToggleKey, BonolithConfig};
 use super::factory::ForceEnable;
 use super::keymap::*;
@@ -104,6 +106,43 @@ fn dialog_failure_message(program: &str, code: Option<i32>, stderr: &str) -> Str
     }
 }
 
+/// `zenity --info` / `--error` / `--warning` titled Bonolith, showing
+/// `text`. The caller decides whether to wait for it (`status`, `output`)
+/// or not (`spawn`).
+fn zenity_message(kind: &str, text: &str) -> std::process::Command {
+    let mut command = std::process::Command::new("zenity");
+    command.args([kind, "--title=Bonolith", &format!("--text={}", text)]);
+    command
+}
+
+/// Split the register dialog's `reading|surface` line and trim both halves.
+/// `None` when the line has no `|`.
+///
+/// Splits on the FIRST '|' only so a surface carrying a literal '|' (e.g.
+/// "a|b") is preserved verbatim. The prior `split('|').collect()[1]` dropped
+/// everything past the second pipe, silently truncating "a|b" to "a" on the
+/// IBus side while Fcitx5 (which does `find('|') + substr`) kept it — the two
+/// frontends then diverged on the same user input. Bug [5] in Fable-5 review
+/// 2026-08-31.
+fn split_word_entry(text: &str) -> Option<(&str, &str)> {
+    let (reading, surface) = text.split_once('|')?;
+    Some((reading.trim(), surface.trim()))
+}
+
+/// Refuse a reading that contains '|' and tell the user; true when refused.
+///
+/// The register-dialog IPC format is `reading|surface`, first-'|' split, so
+/// a pipe in reading would silently redraw the boundary and the row would be
+/// saved with a truncated reading (Devin PR #7 [D6]). Reading is expected to
+/// be hiragana anyway; refuse the input rather than guessing.
+fn reject_pipe_in_reading(reading: &str) -> bool {
+    if !reading.contains('|') {
+        return false;
+    }
+    let _ = zenity_message("--error", "よみに '|' を含めることはできません").spawn();
+    true
+}
+
 /// Log a dialog failure and show it to the user: a zenity error box when
 /// zenity is usable, else a desktop notification via notify-send. Runs
 /// on the caller's (detached) thread and waits for the notifier so no
@@ -185,8 +224,7 @@ impl BonolithEngine {
     /// treatment (see `ReleaseTracker`).
     fn note_press(&self, keyval: u32, consumed: bool) {
         self.pending_release
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_recover()
             .record_press(keyval, consumed);
     }
 
@@ -214,7 +252,7 @@ impl BonolithEngine {
     /// its press-side keyval was not pre-registered (Fable-5 D-group #13
     /// residue). Callers: Muhenkan handling, toggle-off, `disable()`.
     fn mark_disabled(&self) {
-        *self.disabled_at.lock().unwrap_or_else(|e| e.into_inner()) =
+        *self.disabled_at.lock_recover() =
             Some(std::time::Instant::now());
     }
 
@@ -223,11 +261,11 @@ impl BonolithEngine {
     /// Returns true if it (or a prior call) left the engine enabled.
     fn apply_force_enable(&self) -> bool {
         let active = matches!(
-            *self.force.lock().unwrap_or_else(|e| e.into_inner()),
+            *self.force.lock_recover(),
             Some(deadline) if std::time::Instant::now() < deadline
         );
         if active {
-            let mut enabled = self.enabled.lock().unwrap_or_else(|e| e.into_inner());
+            let mut enabled = self.enabled.lock_recover();
             if !*enabled {
                 *enabled = true;
                 info!("Bonolith: force-enable window → enabled=true");
@@ -242,26 +280,12 @@ fn ibus_attachments() -> std::collections::HashMap<String, zvariant::Value<'stat
     std::collections::HashMap::new()
 }
 
-/// Build an IBusAttrList: ("IBusAttrList", {attachments}, av[])
-fn ibus_attr_list() -> zvariant::Value<'static> {
-    zvariant::Value::new(zvariant::Structure::from((
-        "IBusAttrList",
-        ibus_attachments(),
-        Vec::<zvariant::Value>::new(),
-    )))
-}
-
-/// Build an IBusText: ("IBusText", {attachments}, text, v(IBusAttrList))
+/// Build an IBusText with no attributes.
 fn ibus_text(text: &str) -> zvariant::Value<'static> {
-    zvariant::Value::new(zvariant::Structure::from((
-        "IBusText",
-        ibus_attachments(),
-        text.to_string(),
-        ibus_attr_list(),
-    )))
+    ibus_text_with_attrs(text, Vec::new())
 }
 
-/// Build an IBusText with custom attributes.
+/// Build an IBusText: ("IBusText", {attachments}, text, v(IBusAttrList)).
 fn ibus_text_with_attrs(text: &str, attrs: Vec<zvariant::Value<'static>>) -> zvariant::Value<'static> {
     zvariant::Value::new(zvariant::Structure::from((
         "IBusText",
@@ -320,7 +344,7 @@ fn ibus_attribute(attr_type: u32, value: u32, start: u32, end: u32) -> zvariant:
     )))
 }
 
-/// Build an IBusAttrList with the given attributes.
+/// Build an IBusAttrList: ("IBusAttrList", {attachments}, av[attributes])
 fn ibus_attr_list_with(attrs: Vec<zvariant::Value<'static>>) -> zvariant::Value<'static> {
     zvariant::Value::new(zvariant::Structure::from((
         "IBusAttrList",
@@ -343,12 +367,7 @@ fn ibus_text_with_segments(text: &str, ranges: &[(usize, usize)], focus: usize) 
         attrs.push(ibus_attribute(1, 2, start as u32, end as u32));
     }
 
-    zvariant::Value::new(zvariant::Structure::from((
-        "IBusText",
-        ibus_attachments(),
-        text.to_string(),
-        ibus_attr_list_with(attrs),
-    )))
+    ibus_text_with_attrs(text, attrs)
 }
 
 /// Build an IBusLookupTable:
@@ -404,8 +423,7 @@ impl BonolithEngine {
             // the user releases Shift before the letter (bug [28]).
             let owed = self
                 .pending_release
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_recover()
                 .take_release(keyval);
             if owed {
                 return Ok(true);
@@ -434,8 +452,7 @@ impl BonolithEngine {
             const DISABLE_GRACE_MS: u128 = 80;
             let recently_disabled = self
                 .disabled_at
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_recover()
                 .map_or(false, |t| t.elapsed().as_millis() < DISABLE_GRACE_MS);
             if recently_disabled {
                 return Ok(true);
@@ -462,21 +479,20 @@ impl BonolithEngine {
         // these as toggle keys.
         if !has_modifier(state) && !self.is_toggle_key(keyval, state) {
             if keyval == IBUS_KEY_HENKAN_MODE {
-                *self.enabled.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                *self.enabled.lock_recover() = true;
                 info!("Bonolith: Henkan → enabled=true (absolute ON)");
                 self.note_press(keyval, true);
                 return Ok(true);
             }
             if keyval == IBUS_KEY_MUHENKAN {
                 let _ = self.cancel_input(&emitter).await;
-                *self.enabled.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                *self.enabled.lock_recover() = false;
                 self.mark_disabled();
                 info!("Bonolith: Muhenkan → enabled=false (absolute OFF)");
                 // Record so the matching release is consumed even though
                 // enabled just flipped to false.
                 self.pending_release
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_recover()
                     .record_press(keyval, true);
                 return Ok(true);
             }
@@ -484,15 +500,15 @@ impl BonolithEngine {
 
         // Toggle key check — must come before modifier pass-through
         if self.is_toggle_key(keyval, state) {
-            let was_enabled = *self.enabled.lock().unwrap_or_else(|e| e.into_inner());
+            let was_enabled = *self.enabled.lock_recover();
             if was_enabled {
                 let _ = self.cancel_input(&emitter).await;
-                *self.enabled.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                *self.enabled.lock_recover() = false;
                 self.mark_disabled();
             } else {
-                *self.enabled.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                *self.enabled.lock_recover() = true;
             }
-            let now = *self.enabled.lock().unwrap_or_else(|e| e.into_inner());
+            let now = *self.enabled.lock_recover();
             info!("Bonolith: Toggle → enabled={}", now);
             // The toggle-off press leaves us with enabled=false; without
             // this the matching release would slip through the release-
@@ -501,8 +517,7 @@ impl BonolithEngine {
             // Unshift-fold so Shift+letter toggles (bug [11]) survive
             // Shift-first release order — bug [28].
             self.pending_release
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_recover()
                 .record_press(keyval, true);
             return Ok(true);
         }
@@ -515,7 +530,7 @@ impl BonolithEngine {
             return Ok(false);
         }
 
-        let enabled = *self.enabled.lock().unwrap_or_else(|e| e.into_inner());
+        let enabled = *self.enabled.lock_recover();
         if !enabled {
             self.note_press(keyval, false);
             return Ok(false);
@@ -527,8 +542,8 @@ impl BonolithEngine {
         // `work/bug_fix_progress_*.md` for the unification rationale.
         let event = KeyEvent { keyval, state };
         let (outcome, conversion_snapshot) = {
-            let mut engine = self.engine.lock().unwrap_or_else(|e| e.into_inner());
-            let mut converting_flag = *self.converting.lock().unwrap_or_else(|e| e.into_inner());
+            let mut engine = self.engine.lock_recover();
+            let mut converting_flag = *self.converting.lock_recover();
             let outcome = dispatch_key(&mut engine, &mut converting_flag, event);
             // Snapshot the conversion state under the same lock so the D-Bus
             // emission below sees the version the dispatcher just mutated.
@@ -538,7 +553,7 @@ impl BonolithEngine {
                 None
             };
             drop(engine);
-            *self.converting.lock().unwrap_or_else(|e| e.into_inner()) = converting_flag;
+            *self.converting.lock_recover() = converting_flag;
             (outcome, snapshot)
         };
         self.note_press(keyval, outcome.consumed);
@@ -553,7 +568,7 @@ impl BonolithEngine {
         // Adopt an open force-on window so the dialog's field shows 日本語ON the
         // moment it gains focus (no keystroke needed).
         self.apply_force_enable();
-        info!("Bonolith: FocusIn (enabled={})", *self.enabled.lock().unwrap_or_else(|e| e.into_inner()));
+        info!("Bonolith: FocusIn (enabled={})", *self.enabled.lock_recover());
         // Reset the client's IM state on focus so the XIM proxy doesn't carry
         // a stale buffer from the previous window (Mozc parity).
         let _ = Self::hide_preedit_text(&emitter).await;
@@ -589,7 +604,7 @@ impl BonolithEngine {
                 });
             }
             "bonolith-clear-learning" => {
-                let shared = self.engine.lock().unwrap_or_else(|e| e.into_inner()).shared_core();
+                let shared = self.engine.lock_recover().shared_core();
                 std::thread::spawn(move || {
                     Self::run_clear_learning(shared);
                 });
@@ -619,20 +634,15 @@ impl BonolithEngine {
         let _ = Self::hide_preedit_text(&emitter).await;
         let _ = Self::hide_lookup_table(&emitter).await;
         let _ = Self::hide_auxiliary_text(&emitter).await;
-        {
-            let mut engine = self.engine.lock().unwrap_or_else(|e| e.into_inner());
-            engine.reset();
-            engine.clear_conversion();
-        }
-        *self.converting.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.engine.lock_recover().discard_input();
+        *self.converting.lock_recover() = false;
         // Drop any pending release records — the matching release may
         // never reach us if the client swallowed it during the focus
         // change, and a stale entry would silently eat the NEXT
         // press of the same key on a fresh input context (Devin PR
         // #3 #8).
         self.pending_release
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_recover()
             .clear();
         // Deliberately keep `enabled` — standard IMEs hold 日本語ON/OFF per
         // input context across focus changes. Clearing it here made every
@@ -657,7 +667,7 @@ impl BonolithEngine {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) {
         self.apply_force_enable();
-        info!("Bonolith: Enable (enabled={})", *self.enabled.lock().unwrap_or_else(|e| e.into_inner()));
+        info!("Bonolith: Enable (enabled={})", *self.enabled.lock_recover());
         // Reset the client's IM state on enable (Mozc parity).
         let _ = Self::hide_preedit_text(&emitter).await;
         let _ = Self::hide_lookup_table(&emitter).await;
@@ -671,15 +681,14 @@ impl BonolithEngine {
     ) {
         info!("Bonolith: Disable");
         let _ = self.cancel_input(&emitter).await;
-        *self.enabled.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *self.enabled.lock_recover() = false;
         self.mark_disabled();
         // Same rationale as focus_out — a release we're owed may
         // never arrive across a disable, and letting stale entries
         // sit would eat the first matching press after re-enable
         // (Devin PR #3 #8).
         self.pending_release
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_recover()
             .clear();
     }
 
@@ -897,7 +906,7 @@ impl BonolithEngine {
             cursor,
             true,
             1,
-        ).await.map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        ).await.map_err(dbus_failed)?;
 
         // Lookup table for the focused segment's candidates.
         // Devin PR #3 review #7: defensive `.get` so a stale focus
@@ -909,7 +918,7 @@ impl BonolithEngine {
                 emitter,
                 ibus_lookup_table(&seg.candidates, seg.selected),
                 true,
-            ).await.map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+            ).await.map_err(dbus_failed)?;
         }
 
         // Keep auxiliary text explicitly empty so the XIM proxy doesn't
@@ -918,7 +927,7 @@ impl BonolithEngine {
             emitter,
             ibus_text(""),
             false,
-        ).await.map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        ).await.map_err(dbus_failed)?;
 
         Ok(())
     }
@@ -938,7 +947,7 @@ impl BonolithEngine {
             const POLL_INTERVAL_MS: u64 = 60;
             const MAX_POLLS: u32 = 34; // ~2.0s total
             for _ in 0..MAX_POLLS {
-                if engine.lock().unwrap_or_else(|e| e.into_inner()).has_llm_rerank_result() {
+                if engine.lock_recover().has_llm_rerank_result() {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(POLL_INTERVAL_MS)).await;
@@ -949,10 +958,10 @@ impl BonolithEngine {
             // capture the rerank generation so we can bail before the emit if
             // a commit / cancel bumps it between locks.
             let refreshed = {
-                if !*converting.lock().unwrap_or_else(|e| e.into_inner()) {
+                if !*converting.lock_recover() {
                     return;
                 }
-                let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
+                let mut engine = engine.lock_recover();
                 if !engine.apply_llm_rerank() {
                     return;
                 }
@@ -970,8 +979,8 @@ impl BonolithEngine {
                 // any invalidation bumps the generation, so a mismatch means
                 // the snapshot above is already stale.
                 {
-                    let engine = engine.lock().unwrap_or_else(|e| e.into_inner());
-                    if !*converting.lock().unwrap_or_else(|e| e.into_inner())
+                    let engine = engine.lock_recover();
+                    if !*converting.lock_recover()
                         || engine.rerank_generation() != emit_gen
                     {
                         return;
@@ -988,12 +997,8 @@ impl BonolithEngine {
         &self,
         emitter: &SignalEmitter<'_>,
     ) -> zbus::fdo::Result<bool> {
-        {
-            let mut engine = self.engine.lock().unwrap_or_else(|e| e.into_inner());
-            engine.reset();
-            engine.clear_conversion();
-        }
-        *self.converting.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.engine.lock_recover().discard_input();
+        *self.converting.lock_recover() = false;
         // Every preedit we display is mode=1 (PREEDIT_COMMIT), so calling
         // hide_preedit_text directly triggers the client's auto-commit of
         // whatever preedit text was last shown — the exact opposite of
@@ -1012,11 +1017,11 @@ impl BonolithEngine {
             warn!("Bonolith: cancel_input preedit neutralise failed: {}", e);
         }
         Self::hide_preedit_text(emitter).await
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+            .map_err(dbus_failed)?;
         Self::hide_lookup_table(emitter).await
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+            .map_err(dbus_failed)?;
         Self::hide_auxiliary_text(emitter).await
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+            .map_err(dbus_failed)?;
         Ok(true)
     }
 
@@ -1040,19 +1045,19 @@ impl BonolithEngine {
         // paths pre-clear with mode=0 in apply_outcome to prevent
         // double-commit against our own commit_text.
         Self::update_preedit_text(emitter, preedit_text, cursor, visible, 1).await
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+            .map_err(dbus_failed)?;
         // Keep lookup and auxiliary explicitly cleared during romaji buildup
         // so no stale state accumulates in the client (Mozc parity).
         Self::update_lookup_table(
             emitter,
             ibus_lookup_table(&[], 0),
             false,
-        ).await.map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        ).await.map_err(dbus_failed)?;
         Self::update_auxiliary_text(
             emitter,
             ibus_text(""),
             false,
-        ).await.map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        ).await.map_err(dbus_failed)?;
         Ok(())
     }
 
@@ -1092,7 +1097,7 @@ impl BonolithEngine {
         let prop_list = ibus_prop_list(vec![register_prop, manage_prop, export_prop, import_prop, clear_prop]);
 
         Self::register_properties(emitter, prop_list).await
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+            .map_err(dbus_failed)?;
         Ok(())
     }
 
@@ -1119,17 +1124,11 @@ impl BonolithEngine {
                 match dict.export(std::path::Path::new(&path)) {
                     Ok(()) => {
                         info!("Bonolith: Dictionary exported to {}", path);
-                        let _ = std::process::Command::new("zenity")
-                            .args(["--info", "--title=Bonolith",
-                                   &format!("--text=辞書をエクスポートしました: {}", path)])
-                            .spawn();
+                        let _ = zenity_message("--info", &format!("辞書をエクスポートしました: {}", path)).spawn();
                     }
                     Err(e) => {
                         warn!("Bonolith: Export failed: {}", e);
-                        let _ = std::process::Command::new("zenity")
-                            .args(["--error", "--title=Bonolith",
-                                   &format!("--text=エクスポートに失敗しました: {}", e)])
-                            .spawn();
+                        let _ = zenity_message("--error", &format!("エクスポートに失敗しました: {}", e)).spawn();
                     }
                 }
             }
@@ -1156,24 +1155,18 @@ impl BonolithEngine {
                 // until the daemon restarts — the user reported this as
                 // "count is shown but entries don't appear".
                 let shared = SharedCore::global();
-                let mut dict = shared.dictionary.write().unwrap_or_else(|e| e.into_inner());
+                let mut dict = shared.dictionary.write_recover();
                 // Per-entry upsert (Devin PR #3 #2) — the prior
                 // `import` + whole-table sync overwrote rows the other
                 // frontend added since this process started.
                 match dict.import_and_persist(std::path::Path::new(&path)) {
                     Ok(added) => {
                         info!("Bonolith: Imported {} entries from {}", added, path);
-                        let _ = std::process::Command::new("zenity")
-                            .args(["--info", "--title=Bonolith",
-                                   &format!("--text={}件の単語をインポートしました ({})", added, path)])
-                            .spawn();
+                        let _ = zenity_message("--info", &format!("{}件の単語をインポートしました ({})", added, path)).spawn();
                     }
                     Err(e) => {
                         warn!("Bonolith: Import failed: {}", e);
-                        let _ = std::process::Command::new("zenity")
-                            .args(["--error", "--title=Bonolith",
-                                   &format!("--text=インポートに失敗しました: {}", e)])
-                            .spawn();
+                        let _ = zenity_message("--error", &format!("インポートに失敗しました: {}", e)).spawn();
                     }
                 }
             }
@@ -1193,45 +1186,16 @@ impl BonolithEngine {
 
         match output {
             DialogOutcome::Accepted(text) => {
-                // Split on the FIRST '|' only so a surface carrying a
-                // literal '|' (e.g. "a|b") is preserved verbatim. The
-                // prior `split('|').collect()[1]` dropped everything
-                // past the second pipe, silently truncating "a|b" to
-                // "a" on the IBus side while Fcitx5 (which does
-                // `find('|') + substr`) kept it — the two frontends
-                // then diverged on the same user input. Bug [5] in
-                // Fable-5 review 2026-08-31.
-                let Some(sep) = text.find('|') else { return; };
-                let reading = text[..sep].trim();
-                let surface = text[sep + 1..].trim();
+                let Some((reading, surface)) = split_word_entry(&text) else { return; };
                 if reading.is_empty() || surface.is_empty() {
-                    let _ = std::process::Command::new("zenity")
-                        .args(["--error", "--title=Bonolith",
-                               "--text=よみと単語の両方を入力してください"])
-                        .spawn();
+                    let _ = zenity_message("--error", "よみと単語の両方を入力してください").spawn();
                     return;
                 }
-                // Reject readings containing '|': the register-dialog IPC
-                // format is `reading|surface`, first-'|' split, so a
-                // pipe in reading would silently redraw the boundary
-                // and the row would be saved with a truncated reading
-                // (Devin PR #7 [D6]). Reading is expected to be
-                // hiragana anyway; refuse the input rather than
-                // guessing.
-                if reading.contains('|') {
-                    let _ = std::process::Command::new("zenity")
-                        .args(["--error", "--title=Bonolith",
-                               "--text=よみに '|' を含めることはできません"])
-                        .spawn();
+                if reject_pipe_in_reading(reading) {
                     return;
                 }
 
-                let entry = DictionaryEntry {
-                    reading: reading.to_string(),
-                    surface: surface.to_string(),
-                    pos: PartOfSpeech::Noun,
-                    frequency: 8000,
-                };
+                let entry = DictionaryEntry::user_word(reading, surface);
 
                 // Add to live dictionary via SharedCore. Per-row upsert
                 // (Devin PR #3 #2) — the prior add_entry + whole-table
@@ -1239,22 +1203,16 @@ impl BonolithEngine {
                 // process started.
                 let shared = SharedCore::global();
                 {
-                    let mut dict = shared.dictionary.write().unwrap_or_else(|e| e.into_inner());
+                    let mut dict = shared.dictionary.write_recover();
                     if let Err(e) = dict.add_user_entry_and_persist(entry) {
                         warn!("Bonolith: Failed to save user dict: {}", e);
-                        let _ = std::process::Command::new("zenity")
-                            .args(["--error", "--title=Bonolith",
-                                   &format!("--text=保存に失敗しました: {}", e)])
-                            .spawn();
+                        let _ = zenity_message("--error", &format!("保存に失敗しました: {}", e)).spawn();
                         return;
                     }
                 }
 
                 info!("Bonolith: Registered word: {} → {}", reading, surface);
-                let _ = std::process::Command::new("zenity")
-                    .args(["--info", "--title=Bonolith",
-                           &format!("--text=登録しました: {} → {}", reading, surface)])
-                    .spawn();
+                let _ = zenity_message("--info", &format!("登録しました: {} → {}", reading, surface)).spawn();
             }
             _ => { /* cancelled, or failure already reported */ }
         }
@@ -1277,25 +1235,12 @@ impl BonolithEngine {
             return;
         }
 
-        let mut user_scorer = shared.user_scorer.lock().unwrap_or_else(|e| e.into_inner());
-        match user_scorer.clear_scores() {
+        match shared.clear_learning_history() {
             Ok(n) => {
-                let _ = std::process::Command::new("zenity")
-                    .args([
-                        "--info",
-                        "--title=Bonolith",
-                        &format!("--text=学習履歴を消去しました（{} 件）。\n次回起動時から反映されます。", n),
-                    ])
-                    .status();
+                let _ = zenity_message("--info", &format!("学習履歴を消去しました（{} 件）。\n次回起動時から反映されます。", n)).status();
             }
             Err(e) => {
-                let _ = std::process::Command::new("zenity")
-                    .args([
-                        "--error",
-                        "--title=Bonolith",
-                        &format!("--text=エラー: {}", e),
-                    ])
-                    .status();
+                let _ = zenity_message("--error", &format!("エラー: {}", e)).status();
             }
         }
     }
@@ -1304,7 +1249,7 @@ impl BonolithEngine {
     fn run_manage_dict() {
         let shared = SharedCore::global();
         let user_entries: Vec<DictionaryEntry> = {
-            let dict = shared.dictionary.read().unwrap_or_else(|e| e.into_inner());
+            let dict = shared.dictionary.read_recover();
             dict.user_entries().to_vec()
         };
 
@@ -1318,11 +1263,8 @@ impl BonolithEngine {
 
         const MAX_DISPLAY: usize = 500;
         if user_entries.len() > MAX_DISPLAY {
-            let _ = std::process::Command::new("zenity")
-                .args(["--warning", "--title=Bonolith",
-                       &format!("--text=ユーザー辞書のエントリが{}件を超えています ({} 件)。\n先頭 {} 件のみ表示します。\nエクスポートして内容を確認してください。",
-                           MAX_DISPLAY, user_entries.len(), MAX_DISPLAY)])
-                .output();
+            let _ = zenity_message("--warning", &format!("ユーザー辞書のエントリが{}件を超えています ({} 件)。\n先頭 {} 件のみ表示します。\nエクスポートして内容を確認してください。",
+                           MAX_DISPLAY, user_entries.len(), MAX_DISPLAY)).output();
         }
 
         // Step 1: Show list and let user select an entry
@@ -1411,17 +1353,14 @@ impl BonolithEngine {
         }
 
         let shared = SharedCore::global();
-        let mut dict = shared.dictionary.write().unwrap_or_else(|e| e.into_inner());
+        let mut dict = shared.dictionary.write_recover();
         // Per-row DELETE (Devin PR #3 #2).
         match dict.remove_user_entry_and_persist(&reading, &surface) {
             Ok(true) => Self::notify_dict_updated(),
             Ok(false) => {} // row already gone (raced)
             Err(e) => {
                 warn!("Bonolith: Failed to delete user entry: {}", e);
-                let _ = std::process::Command::new("zenity")
-                    .args(["--error", "--title=Bonolith",
-                           &format!("--text=削除に失敗しました: {}", e)])
-                    .spawn();
+                let _ = zenity_message("--error", &format!("削除に失敗しました: {}", e)).spawn();
             }
         }
     }
@@ -1440,21 +1379,11 @@ impl BonolithEngine {
         ]);
 
         let DialogOutcome::Accepted(text) = output else { return; };
-        // First '|' only — see the register-path comment above for
-        // rationale (bug [5]).
-        let Some(sep) = text.find('|') else { return; };
-        let new_reading = text[..sep].trim();
-        let new_surface = text[sep + 1..].trim();
+        let Some((new_reading, new_surface)) = split_word_entry(&text) else { return; };
         if new_reading.is_empty() || new_surface.is_empty() {
             return;
         }
-        // Reject '|' in reading — see the register-path comment
-        // above for rationale (Devin PR #7 [D6]).
-        if new_reading.contains('|') {
-            let _ = std::process::Command::new("zenity")
-                .args(["--error", "--title=Bonolith",
-                       "--text=よみに '|' を含めることはできません"])
-                .spawn();
+        if reject_pipe_in_reading(new_reading) {
             return;
         }
         if new_reading == old_reading && new_surface == old_surface {
@@ -1462,7 +1391,7 @@ impl BonolithEngine {
         }
 
         let shared = SharedCore::global();
-        let mut dict = shared.dictionary.write().unwrap_or_else(|e| e.into_inner());
+        let mut dict = shared.dictionary.write_recover();
         // Per-row DELETE-then-UPSERT (Devin PR #3 #2). POS/frequency
         // preserved from the old row.
         match dict.update_user_entry_and_persist(
@@ -1472,10 +1401,7 @@ impl BonolithEngine {
             Ok(false) => {} // concurrently deleted
             Err(e) => {
                 warn!("Bonolith: Failed to update user entry: {}", e);
-                let _ = std::process::Command::new("zenity")
-                    .args(["--error", "--title=Bonolith",
-                           &format!("--text=保存に失敗しました: {}", e)])
-                    .spawn();
+                let _ = zenity_message("--error", &format!("保存に失敗しました: {}", e)).spawn();
             }
         }
     }
@@ -1485,10 +1411,7 @@ impl BonolithEngine {
     /// `apply_user_entries_locked` (removed with Devin PR #3 #2 in
     /// favour of row-level persist methods on Dictionary).
     fn notify_dict_updated() {
-        let _ = std::process::Command::new("zenity")
-            .args(["--info", "--title=Bonolith",
-                   "--text=辞書を更新しました"])
-            .spawn();
+        let _ = zenity_message("--info", "辞書を更新しました").spawn();
     }
 
 }
@@ -1518,7 +1441,7 @@ mod tests {
     }
 
     use super::{
-        dialog_failure_message, is_display_error, run_dialog, DialogOutcome, WORD_REGISTER_SCRIPT,
+        dialog_failure_message, is_display_error, run_dialog, split_word_entry, DialogOutcome, WORD_REGISTER_SCRIPT,
     };
 
     #[test]
@@ -1549,6 +1472,13 @@ mod tests {
         );
         let msg = dialog_failure_message("/usr/bin/python3", Some(2), &stderr);
         assert!(msg.contains("./scripts/install.sh"), "{msg}");
+    }
+
+    #[test]
+    fn word_entry_splits_on_first_pipe_and_trims() {
+        assert_eq!(split_word_entry(" かな | 仮|名 "), Some(("かな", "仮|名")));
+        assert_eq!(split_word_entry("かな|"), Some(("かな", "")));
+        assert_eq!(split_word_entry("かな"), None);
     }
 
     #[test]

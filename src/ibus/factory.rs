@@ -9,6 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zbus::{connection::Builder, interface, object_server::SignalEmitter, Connection};
 
+use bonolith::sync::MutexRecover;
+
+use super::dbus_failed;
 use super::config::BonolithConfig;
 use super::engine_impl::BonolithEngine;
 
@@ -65,13 +68,13 @@ impl BonolithControl {
     /// key flips itself 日本語ON. Idempotent and order-independent — safe to
     /// call on every field focus-in.
     async fn force_enable(&self) {
-        *self.force.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + FORCE_WINDOW);
+        *self.force.lock_recover() = Some(Instant::now() + FORCE_WINDOW);
         info!("Bonolith Control: ForceEnable (+{:?})", FORCE_WINDOW);
     }
 
     /// Close the force-on window early (dialog is closing).
     async fn force_enable_clear(&self) {
-        *self.force.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.force.lock_recover() = None;
         info!("Bonolith Control: ForceEnableClear");
     }
 }
@@ -102,7 +105,7 @@ impl BonolithFactory {
             .object_server()
             .at(path.as_str(), engine)
             .await
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+            .map_err(dbus_failed)?;
 
         if !inserted {
             warn!(
@@ -117,7 +120,7 @@ impl BonolithFactory {
 
         Ok(path
             .try_into()
-            .map_err(|e: zbus::zvariant::Error| zbus::fdo::Error::Failed(e.to_string()))?)
+            .map_err(|e: zbus::zvariant::Error| dbus_failed(e))?)
     }
 }
 

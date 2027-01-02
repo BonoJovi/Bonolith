@@ -10,30 +10,13 @@ use std::ffi::CString;
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
-use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use crate::core::dictionary::{DictionaryEntry, PartOfSpeech};
+use crate::core::dictionary::DictionaryEntry;
 use crate::engine::dispatch::{
     self, dispatch_key, KeyEvent, ReleaseTracker,
 };
 use crate::engine::{ConversionEngine, SharedCore};
-
-/// Acquire a write lock, unpoisoning on the fly. Poisoning happens when a
-/// previous holder panicked; the shared engine data is our own and cannot
-/// leave the process in a state that we cannot recover from — returning
-/// `into_inner()` gives us the guard back so the extern "C" caller keeps
-/// working instead of the whole IME dying on the next FFI call.
-fn write_lock_recover<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    lock.write().unwrap_or_else(|e| e.into_inner())
-}
-
-fn read_lock_recover<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-    lock.read().unwrap_or_else(|e| e.into_inner())
-}
-
-fn mutex_lock_recover<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
-    lock.lock().unwrap_or_else(|e| e.into_inner())
-}
+use crate::sync::RwLockRecover;
 
 /// Wrap an extern "C" function body so a panic can never unwind past the
 /// FFI boundary. Any panic (which would otherwise be undefined behavior
@@ -50,6 +33,21 @@ where
             default
         }
     }
+}
+
+/// `ffi_boundary` for a per-context entry point. `ctx` is the caller's
+/// `ctx.as_mut()` / `ctx.as_ref()`: a null context returns `default`
+/// without running `body`, the same as every function checked by hand before.
+fn with_ctx<C, R: Copy>(ctx: Option<C>, default: R, body: impl FnOnce(C) -> R) -> R {
+    ffi_boundary(default, || ctx.map_or(default, body))
+}
+
+/// Store `text` in one of the context's cached C strings and return a
+/// pointer to it, valid until that cache is written again. Text with an
+/// interior NUL becomes the empty string.
+fn cache_cstr(slot: &mut CString, text: impl Into<Vec<u8>>) -> *const c_char {
+    *slot = CString::new(text).unwrap_or_default();
+    slot.as_ptr()
 }
 
 /// Read a nul-terminated C string as an owned `String`, or `None` on
@@ -178,9 +176,7 @@ pub unsafe extern "C" fn bonolith_handle_key(
     keyval: u32,
     state: u32,
 ) -> bool {
-    ffi_boundary(false, || {
-        let Some(ctx) = (unsafe { ctx.as_mut() }) else { return false; };
-
+    with_ctx(unsafe { ctx.as_mut() }, false, |ctx| {
         // Consume a release only when we consumed its press. The old
         // "eat every release while composing" gate swallowed the release
         // of a passed-through Backspace whenever the user typed the next
@@ -210,11 +206,8 @@ pub unsafe extern "C" fn bonolith_handle_key(
 /// The returned pointer is valid until the next call to any bonolith_* function.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bonolith_get_preedit(ctx: *mut BonolithContext) -> *const c_char {
-    ffi_boundary(ptr::null(), || {
-        let Some(ctx) = (unsafe { ctx.as_mut() }) else { return ptr::null(); };
-        let preedit = ctx.engine.preedit();
-        ctx.cache_preedit = CString::new(preedit).unwrap_or_default();
-        ctx.cache_preedit.as_ptr()
+    with_ctx(unsafe { ctx.as_mut() }, ptr::null(), |ctx| {
+        cache_cstr(&mut ctx.cache_preedit, ctx.engine.preedit())
     })
 }
 
@@ -223,13 +216,9 @@ pub unsafe extern "C" fn bonolith_get_preedit(ctx: *mut BonolithContext) -> *con
 /// The returned pointer is valid until the next call to any bonolith_* function.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bonolith_poll_commit(ctx: *mut BonolithContext) -> *const c_char {
-    ffi_boundary(ptr::null(), || {
-        let Some(ctx) = (unsafe { ctx.as_mut() }) else { return ptr::null(); };
+    with_ctx(unsafe { ctx.as_mut() }, ptr::null(), |ctx| {
         match ctx.pending_commit.take() {
-            Some(text) => {
-                ctx.cache_commit = CString::new(text).unwrap_or_default();
-                ctx.cache_commit.as_ptr()
-            }
+            Some(text) => cache_cstr(&mut ctx.cache_commit, text),
             None => ptr::null(),
         }
     })
@@ -238,8 +227,7 @@ pub unsafe extern "C" fn bonolith_poll_commit(ctx: *mut BonolithContext) -> *con
 /// Returns true if the engine is in conversion mode.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bonolith_is_converting(ctx: *mut BonolithContext) -> bool {
-    ffi_boundary(false, || {
-        let Some(ctx) = (unsafe { ctx.as_ref() }) else { return false; };
+    with_ctx(unsafe { ctx.as_ref() }, false, |ctx| {
         ctx.converting
     })
 }
@@ -249,8 +237,7 @@ pub unsafe extern "C" fn bonolith_is_converting(ctx: *mut BonolithContext) -> bo
 /// this to decide whether to poll `bonolith_poll_apply_rerank`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bonolith_rerank_pending(ctx: *mut BonolithContext) -> bool {
-    ffi_boundary(false, || {
-        let Some(ctx) = (unsafe { ctx.as_ref() }) else { return false; };
+    with_ctx(unsafe { ctx.as_ref() }, false, |ctx| {
         ctx.engine.rerank_inflight()
     })
 }
@@ -260,8 +247,7 @@ pub unsafe extern "C" fn bonolith_rerank_pending(ctx: *mut BonolithContext) -> b
 /// blocking: returns false when no result is ready yet.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bonolith_poll_apply_rerank(ctx: *mut BonolithContext) -> bool {
-    ffi_boundary(false, || {
-        let Some(ctx) = (unsafe { ctx.as_mut() }) else { return false; };
+    with_ctx(unsafe { ctx.as_mut() }, false, |ctx| {
         ctx.engine.apply_llm_rerank()
     })
 }
@@ -269,8 +255,7 @@ pub unsafe extern "C" fn bonolith_poll_apply_rerank(ctx: *mut BonolithContext) -
 /// Returns true if there is preedit text.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bonolith_has_preedit(ctx: *mut BonolithContext) -> bool {
-    ffi_boundary(false, || {
-        let Some(ctx) = (unsafe { ctx.as_ref() }) else { return false; };
+    with_ctx(unsafe { ctx.as_ref() }, false, |ctx| {
         !ctx.engine.preedit().is_empty()
     })
 }
@@ -279,21 +264,18 @@ pub unsafe extern "C" fn bonolith_has_preedit(ctx: *mut BonolithContext) -> bool
 /// The returned pointer is valid until the next call to any bonolith_* function.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bonolith_composed_text(ctx: *mut BonolithContext) -> *const c_char {
-    ffi_boundary(ptr::null(), || {
-        let Some(ctx) = (unsafe { ctx.as_mut() }) else { return ptr::null(); };
+    with_ctx(unsafe { ctx.as_mut() }, ptr::null(), |ctx| {
         let text = ctx.engine.conversion_state()
             .map(|s| s.composed_text())
             .unwrap_or_default();
-        ctx.cache_composed = CString::new(text).unwrap_or_default();
-        ctx.cache_composed.as_ptr()
+        cache_cstr(&mut ctx.cache_composed, text)
     })
 }
 
 /// Get the number of segments in the current conversion.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bonolith_segment_count(ctx: *mut BonolithContext) -> i32 {
-    ffi_boundary(0, || {
-        let Some(ctx) = (unsafe { ctx.as_ref() }) else { return 0; };
+    with_ctx(unsafe { ctx.as_ref() }, 0, |ctx| {
         ctx.engine.conversion_state()
             .map(|s| s.segments.len() as i32)
             .unwrap_or(0)
@@ -303,47 +285,40 @@ pub unsafe extern "C" fn bonolith_segment_count(ctx: *mut BonolithContext) -> i3
 /// Get the currently focused segment index.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bonolith_focus_index(ctx: *mut BonolithContext) -> i32 {
-    ffi_boundary(0, || {
-        let Some(ctx) = (unsafe { ctx.as_ref() }) else { return 0; };
+    with_ctx(unsafe { ctx.as_ref() }, 0, |ctx| {
         ctx.engine.conversion_state()
             .map(|s| s.focus as i32)
             .unwrap_or(0)
     })
 }
 
+/// Character range `(start, end)` of segment `seg` in the composed text, or
+/// `None` when not converting or `seg` is out of range.
+fn segment_range(ctx: &BonolithContext, seg: i32) -> Option<(usize, usize)> {
+    let ranges = ctx.engine.conversion_state()?.segment_char_ranges();
+    ranges.get(seg as usize).copied()
+}
+
 /// Get the character start position of a segment in the composed text.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bonolith_segment_start_chars(ctx: *mut BonolithContext, seg: i32) -> i32 {
-    ffi_boundary(0, || {
-        let Some(ctx) = (unsafe { ctx.as_ref() }) else { return 0; };
-        ctx.engine.conversion_state()
-            .and_then(|s| {
-                let ranges = s.segment_char_ranges();
-                ranges.get(seg as usize).map(|(start, _)| *start as i32)
-            })
-            .unwrap_or(0)
+    with_ctx(unsafe { ctx.as_ref() }, 0, |ctx| {
+        segment_range(ctx, seg).map_or(0, |(start, _)| start as i32)
     })
 }
 
 /// Get the character length of a segment in the composed text.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bonolith_segment_char_len(ctx: *mut BonolithContext, seg: i32) -> i32 {
-    ffi_boundary(0, || {
-        let Some(ctx) = (unsafe { ctx.as_ref() }) else { return 0; };
-        ctx.engine.conversion_state()
-            .and_then(|s| {
-                let ranges = s.segment_char_ranges();
-                ranges.get(seg as usize).map(|(start, end)| (end - start) as i32)
-            })
-            .unwrap_or(0)
+    with_ctx(unsafe { ctx.as_ref() }, 0, |ctx| {
+        segment_range(ctx, seg).map_or(0, |(start, end)| (end - start) as i32)
     })
 }
 
 /// Get the number of candidates for the focused segment.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bonolith_candidate_count(ctx: *mut BonolithContext) -> i32 {
-    ffi_boundary(0, || {
-        let Some(ctx) = (unsafe { ctx.as_ref() }) else { return 0; };
+    with_ctx(unsafe { ctx.as_ref() }, 0, |ctx| {
         ctx.engine.conversion_state()
             .map(|s| s.segments[s.focus].candidates.len() as i32)
             .unwrap_or(0)
@@ -354,24 +329,21 @@ pub unsafe extern "C" fn bonolith_candidate_count(ctx: *mut BonolithContext) -> 
 /// The returned pointer is valid until the next call to any bonolith_* function.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bonolith_candidate_text(ctx: *mut BonolithContext, index: i32) -> *const c_char {
-    ffi_boundary(ptr::null(), || {
-        let Some(ctx) = (unsafe { ctx.as_mut() }) else { return ptr::null(); };
+    with_ctx(unsafe { ctx.as_mut() }, ptr::null(), |ctx| {
         let text = ctx.engine.conversion_state()
             .and_then(|s| {
                 let seg = &s.segments[s.focus];
                 seg.candidates.get(index as usize).map(|c| c.as_str())
             })
             .unwrap_or("");
-        ctx.cache_candidate = CString::new(text).unwrap_or_default();
-        ctx.cache_candidate.as_ptr()
+        cache_cstr(&mut ctx.cache_candidate, text)
     })
 }
 
 /// Get the selected candidate index for the focused segment.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bonolith_selected_index(ctx: *mut BonolithContext) -> i32 {
-    ffi_boundary(0, || {
-        let Some(ctx) = (unsafe { ctx.as_ref() }) else { return 0; };
+    with_ctx(unsafe { ctx.as_ref() }, 0, |ctx| {
         ctx.engine.conversion_state()
             .map(|s| s.segments[s.focus].selected as i32)
             .unwrap_or(0)
@@ -381,10 +353,8 @@ pub unsafe extern "C" fn bonolith_selected_index(ctx: *mut BonolithContext) -> i
 /// Reset the engine state (called on focus change, deactivation, etc.)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bonolith_reset(ctx: *mut BonolithContext) {
-    ffi_boundary((), || {
-        let Some(ctx) = (unsafe { ctx.as_mut() }) else { return; };
-        ctx.engine.reset();
-        ctx.engine.clear_conversion();
+    with_ctx(unsafe { ctx.as_mut() }, (), |ctx| {
+        ctx.engine.discard_input();
         ctx.converting = false;
         ctx.pending_commit = None;
     })
@@ -397,8 +367,7 @@ pub unsafe extern "C" fn bonolith_reset(ctx: *mut BonolithContext) {
 /// bonolith_poll_commit(). No-op when nothing is composing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bonolith_commit_input(ctx: *mut BonolithContext) {
-    ffi_boundary((), || {
-        let Some(ctx) = (unsafe { ctx.as_mut() }) else { return; };
+    with_ctx(unsafe { ctx.as_mut() }, (), |ctx| {
         if ctx.converting {
             if let Some(text) = ctx.engine.commit_conversion() {
                 ctx.pending_commit = Some(text);
@@ -421,8 +390,7 @@ pub unsafe extern "C" fn bonolith_commit_input(ctx: *mut BonolithContext) {
 /// bonolith_handle_key() or bonolith_get_ui_state().
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bonolith_get_ui_state(ctx: *mut BonolithContext, out: *mut BonolithUiState) {
-    ffi_boundary((), || {
-        let Some(ctx) = (unsafe { ctx.as_mut() }) else { return; };
+    with_ctx(unsafe { ctx.as_mut() }, (), |ctx| {
         let Some(out) = (unsafe { out.as_mut() }) else { return; };
 
         // Zero-init segments and candidates
@@ -435,13 +403,8 @@ pub unsafe extern "C" fn bonolith_get_ui_state(ctx: *mut BonolithContext, out: *
 
         // 1) Committed text
         match ctx.pending_commit.take() {
-            Some(text) => {
-                ctx.cache_commit = CString::new(text).unwrap_or_default();
-                out.committed = ctx.cache_commit.as_ptr();
-            }
-            None => {
-                out.committed = ptr::null();
-            }
+            Some(text) => out.committed = cache_cstr(&mut ctx.cache_commit, text),
+            None => out.committed = ptr::null(),
         }
 
         // 2) Conversion state
@@ -476,8 +439,7 @@ pub unsafe extern "C" fn bonolith_get_ui_state(ctx: *mut BonolithContext, out: *
                 let Some(seg) = state.segments.get(state.focus) else {
                     out.candidate_count = 0;
                     out.selected_index = 0;
-                    ctx.cache_composed = CString::new(composed).unwrap_or_default();
-                    out.preedit = ctx.cache_composed.as_ptr();
+                    out.preedit = cache_cstr(&mut ctx.cache_composed, composed);
                     out.has_preedit = true;
                     return;
                 };
@@ -522,8 +484,7 @@ pub unsafe extern "C" fn bonolith_get_ui_state(ctx: *mut BonolithContext, out: *
                     out.candidates[j] = cs.as_ptr();
                 }
 
-                ctx.cache_composed = CString::new(composed).unwrap_or_default();
-                out.preedit = ctx.cache_composed.as_ptr();
+                out.preedit = cache_cstr(&mut ctx.cache_composed, composed);
                 out.has_preedit = true;
             } else {
                 out.preedit = ptr::null();
@@ -542,8 +503,7 @@ pub unsafe extern "C" fn bonolith_get_ui_state(ctx: *mut BonolithContext, out: *
             let preedit = ctx.engine.preedit();
             out.has_preedit = !preedit.is_empty();
             if out.has_preedit {
-                ctx.cache_preedit = CString::new(preedit).unwrap_or_default();
-                out.preedit = ctx.cache_preedit.as_ptr();
+                out.preedit = cache_cstr(&mut ctx.cache_preedit, preedit);
             } else {
                 out.preedit = ptr::null();
             }
@@ -568,6 +528,13 @@ pub struct BonolithDictEntries {
     pub count: i32,
 }
 
+impl BonolithDictEntries {
+    /// No entries (null pointer, zero count): nothing for the caller to free.
+    fn empty() -> Self {
+        Self { entries: ptr::null_mut(), count: 0 }
+    }
+}
+
 /// Add a word to the user dictionary and save to disk.
 /// Returns true on success.
 #[unsafe(no_mangle)]
@@ -582,15 +549,10 @@ pub unsafe extern "C" fn bonolith_dict_add_entry(
             return false;
         }
 
-        let entry = DictionaryEntry {
-            reading,
-            surface,
-            pos: PartOfSpeech::Noun,
-            frequency: 8000,
-        };
+        let entry = DictionaryEntry::user_word(reading, surface);
 
         let shared = SharedCore::global();
-        let mut dict = write_lock_recover(&shared.dictionary);
+        let mut dict = shared.dictionary.write_recover();
         // Per-row upsert (Devin PR #3 #2) — the prior whole-table
         // replace_all wiped rows the other frontend added since this
         // process started.
@@ -627,7 +589,7 @@ pub unsafe extern "C" fn bonolith_dict_delete_entry_by_identity(
         let Some(surface) = (unsafe { cstr_to_string(surface) }) else { return false; };
 
         let shared = SharedCore::global();
-        let mut dict = write_lock_recover(&shared.dictionary);
+        let mut dict = shared.dictionary.write_recover();
         // Per-row DELETE (Devin PR #3 #2) — the prior replace_all
         // wiped rows the other frontend added since this process
         // started. Callers treat `false` as "nothing to do".
@@ -658,7 +620,7 @@ pub unsafe extern "C" fn bonolith_dict_update_entry_by_identity(
         }
 
         let shared = SharedCore::global();
-        let mut dict = write_lock_recover(&shared.dictionary);
+        let mut dict = shared.dictionary.write_recover();
         // Per-row DELETE-then-UPSERT (Devin PR #3 #2) — the prior
         // replace_all wiped concurrent additions from the other
         // frontend. POS/frequency are preserved from the old row.
@@ -675,20 +637,13 @@ pub unsafe extern "C" fn bonolith_dict_update_entry_by_identity(
 /// Get all user dictionary entries. Caller must free with bonolith_dict_free_entries().
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bonolith_dict_get_user_entries() -> BonolithDictEntries {
-    let empty = BonolithDictEntries {
-        entries: ptr::null_mut(),
-        count: 0,
-    };
-    ffi_boundary(empty, || {
+    ffi_boundary(BonolithDictEntries::empty(), || {
         let shared = SharedCore::global();
-        let dict = read_lock_recover(&shared.dictionary);
+        let dict = shared.dictionary.read_recover();
         let user = dict.user_entries();
 
         if user.is_empty() {
-            return BonolithDictEntries {
-                entries: ptr::null_mut(),
-                count: 0,
-            };
+            return BonolithDictEntries::empty();
         }
 
         let count = user.len();
@@ -696,10 +651,7 @@ pub unsafe extern "C" fn bonolith_dict_get_user_entries() -> BonolithDictEntries
             Ok(l) => l,
             Err(e) => {
                 log::error!("bonolith_dict_get_user_entries: layout overflow count={count}: {e}");
-                return BonolithDictEntries {
-                    entries: ptr::null_mut(),
-                    count: 0,
-                };
+                return BonolithDictEntries::empty();
             }
         };
         let entries = unsafe { std::alloc::alloc(layout) as *mut BonolithDictEntry };
@@ -707,10 +659,7 @@ pub unsafe extern "C" fn bonolith_dict_get_user_entries() -> BonolithDictEntries
             log::error!(
                 "bonolith_dict_get_user_entries: allocation failed count={count}"
             );
-            return BonolithDictEntries {
-                entries: ptr::null_mut(),
-                count: 0,
-            };
+            return BonolithDictEntries::empty();
         }
 
         for (i, e) in user.iter().enumerate() {
@@ -769,7 +718,7 @@ pub unsafe extern "C" fn bonolith_dict_export(path: *const c_char) -> bool {
         let Some(path) = (unsafe { cstr_to_string(path) }) else { return false; };
         let path = std::path::PathBuf::from(path);
         let shared = SharedCore::global();
-        let dict = read_lock_recover(&shared.dictionary);
+        let dict = shared.dictionary.read_recover();
         dict.export(&path).is_ok()
     })
 }
@@ -781,7 +730,7 @@ pub unsafe extern "C" fn bonolith_dict_import(path: *const c_char) -> i32 {
         let Some(path) = (unsafe { cstr_to_string(path) }) else { return -1; };
         let path = std::path::PathBuf::from(path);
         let shared = SharedCore::global();
-        let mut dict = write_lock_recover(&shared.dictionary);
+        let mut dict = shared.dictionary.write_recover();
         // Per-entry upsert (Devin PR #3 #2) — the prior `import` +
         // whole-table `sync_user_entries_to_store` overwrote rows the
         // other frontend added since this process started.
@@ -798,8 +747,7 @@ pub unsafe extern "C" fn bonolith_dict_import(path: *const c_char) -> i32 {
 pub unsafe extern "C" fn bonolith_clear_learning() -> i32 {
     ffi_boundary(-1, || {
         let shared = SharedCore::global();
-        let mut user_scorer = mutex_lock_recover(&shared.user_scorer);
-        match user_scorer.clear_scores() {
+        match shared.clear_learning_history() {
             Ok(n) => n as i32,
             Err(_) => -1,
         }

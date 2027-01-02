@@ -10,6 +10,8 @@
 
 mod http_scorer;
 
+use crate::core::chars::{is_hiragana, is_kanji};
+
 /// Neutral LLM score, returned when the model provides no usable signal
 /// (empty context, missing probabilities). Used as the midpoint of the
 /// scorer's 0.3–0.9 output band and as an explicit "no LLM opinion" value
@@ -205,16 +207,6 @@ impl LlmScorer for MockScorer {
     fn warm_cache(&self, _context: &str) {
         // No-op for mock
     }
-}
-
-fn is_kanji(c: char) -> bool {
-    // CJK Unified Ideographs
-    ('\u{4E00}'..='\u{9FFF}').contains(&c)
-        || ('\u{3400}'..='\u{4DBF}').contains(&c) // CJK Extension A
-}
-
-fn is_hiragana(c: char) -> bool {
-    ('\u{3040}'..='\u{309F}').contains(&c)
 }
 
 #[cfg(test)]

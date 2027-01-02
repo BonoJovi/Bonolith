@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::core::{
+    chars::is_katakana,
     dictionary::{connection_cost, Dictionary, DictionaryEntry, PartOfSpeech, Segment},
     grammar::GrammarEngine,
     llm::LlmEngine,
@@ -22,6 +23,7 @@ use crate::core::{
     store::DictStore,
     user_scorer::UserScorer,
 };
+use crate::sync::{MutexRecover, RwLockRecover};
 
 /// Candidate-ordering bonus (on the `effective_score_with` scale, where
 /// freq/10000 ≈ 0.3–0.9 and user learning is ×2.0) for entries whose POS
@@ -289,6 +291,13 @@ pub struct SharedCore {
 static SHARED_CORE: OnceLock<Arc<SharedCore>> = OnceLock::new();
 
 impl SharedCore {
+    /// Clear all user learning history (scores and learned segmentations)
+    /// from memory and the database. Returns the number of rows deleted.
+    /// Both frontends' "clear learning" menu items come here.
+    pub fn clear_learning_history(&self) -> std::io::Result<usize> {
+        self.user_scorer.lock_recover().clear_scores()
+    }
+
     /// Get or initialize the global shared core.
     pub fn global() -> Arc<SharedCore> {
         SHARED_CORE
@@ -398,8 +407,7 @@ impl SharedCore {
         // calls matches the order commits acquired this guard.
         let mut pending = self
             .pending_llm_context
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_recover();
         match self.llm.try_lock() {
             Ok(mut llm) => {
                 for entry in pending.drain(..) {
@@ -424,8 +432,7 @@ impl SharedCore {
         let pending: Vec<String> = std::mem::take(
             &mut *self
                 .pending_llm_context
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
+                .lock_recover(),
         );
         for entry in pending {
             llm.update_context(&entry);
@@ -569,9 +576,9 @@ impl ConversionEngine {
             return None;
         }
 
-        let dict = self.shared.dictionary.read().unwrap_or_else(|e| e.into_inner());
+        let dict = self.shared.dictionary.read_recover();
         let segments = {
-            let user_scorer = self.shared.user_scorer.lock().unwrap_or_else(|e| e.into_inner());
+            let user_scorer = self.shared.user_scorer.lock_recover();
             dict.segment_with_boost(&kana, |reading, entries| {
                 // Don't boost single-char segments — learned single-kana scores (の, が, い...)
                 // are very high and distort segmentation by encouraging excessive splitting.
@@ -606,7 +613,7 @@ impl ConversionEngine {
         // corrupt DB rows fall back to the DP result.
         let kana_char_len = kana.chars().count();
         let learned = {
-            let scorer = self.shared.user_scorer.lock().unwrap_or_else(|e| e.into_inner());
+            let scorer = self.shared.user_scorer.lock_recover();
             scorer.lookup_segmentation(&kana).map(|v| v.to_vec())
         };
         // Track whether the initial layout the user is about to see
@@ -673,8 +680,7 @@ impl ConversionEngine {
                 let mut scorer = self
                     .shared
                     .user_scorer
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock_recover();
                 scorer.forget_segmentation(&kana);
             } else if valid && learned_matches_chosen {
                 // learned == chosen but != heuristic_only. The LLM
@@ -1042,6 +1048,13 @@ impl ConversionEngine {
         self.convert_focused_to(KanaForm::Katakana)
     }
 
+    /// Drop everything being typed: the romaji buffer and any conversion.
+    /// Used by Escape, focus loss, reset and disable in both frontends.
+    pub fn discard_input(&mut self) {
+        self.reset();
+        self.clear_conversion();
+    }
+
     /// Clear conversion state (on commit or global cancel — Muhenkan /
     /// toggle-off / IBus reset / disable). Drops the segments outright,
     /// which is the correct behaviour for a global cancel: the user is
@@ -1114,7 +1127,7 @@ impl ConversionEngine {
         // starts pre-split the way the user wants — see
         // [`UserScorer::record_segmentation`].
         {
-            let mut user_scorer = self.shared.user_scorer.lock().unwrap_or_else(|e| e.into_inner());
+            let mut user_scorer = self.shared.user_scorer.lock_recover();
             for seg in &state.segments {
                 if seg.user_selected {
                     let surface = &seg.candidates[seg.selected];
@@ -1166,13 +1179,6 @@ impl ConversionEngine {
         Some(text)
     }
 
-    /// Clear all user learning history (scores) from memory and the database.
-    /// Returns the number of rows deleted, or an error string.
-    pub fn clear_learning_history(&self) -> Result<usize, String> {
-        let mut user_scorer = self.shared.user_scorer.lock().unwrap_or_else(|e| e.into_inner());
-        user_scorer.clear_scores().map_err(|e| e.to_string())
-    }
-
     /// Return a reference to the shared core, for use in background threads.
     pub fn shared_core(&self) -> Arc<SharedCore> {
         self.shared.clone()
@@ -1193,53 +1199,26 @@ impl ConversionEngine {
     /// Candidates are ordered by effective score (dictionary frequency + user learning).
     /// LLM reranking is triggered separately in the background.
     fn build_segment_states(&self, segments: &[Segment]) -> Vec<SegmentState> {
-        let user_scorer = self.shared.user_scorer.lock().unwrap_or_else(|e| e.into_inner());
+        let user_scorer = self.shared.user_scorer.lock_recover();
         segments
             .iter()
             .map(|seg| {
-                let mut entries: Vec<&DictionaryEntry> = seg.candidates.iter().collect();
                 // `Dictionary::segment` puts the best candidate of the POS the
                 // DP chose for this span first (its connection costs picked
                 // it — e.g. 補足 Noun over 細く Adjective before 説明). Keep a
                 // small bonus for that POS so the raw-frequency re-sort
-                // below doesn't undo the decision; user learning (×2.0)
-                // still outweighs it.
+                // in `rank_candidates` doesn't undo the decision; user
+                // learning (×2.0) still outweighs it.
                 let dp_pos = seg.candidates.first().map(|e| e.pos);
-                let score = |e: &DictionaryEntry| {
-                    let base = Self::effective_score_with(&user_scorer, &seg.reading, e);
-                    if Some(e.pos) == dp_pos { base + DP_POS_BONUS } else { base }
-                };
-                entries.sort_by(|a, b| {
-                    score(b).partial_cmp(&score(a)).unwrap_or(std::cmp::Ordering::Equal)
-                });
-                // Dedupe entries by surface — the same kanji surface can
-                // reach us multiple times when IPADIC ships POS variants
-                // (早く is both Noun 7500 and Adverb 3494 for はやく; 苦
-                // is both Noun 3269 and Suffix 1482 for く) or when the
-                // affix-merge synthesizer produces a compound already
-                // present as a whole-word dict entry. Since entries is
-                // already sorted highest-score-first, retaining first
-                // occurrence keeps the best-scored representative. This
-                // MUST run before the kana insert-position calculation
-                // so `entries` and the eventual `candidates` array stay
-                // index-parallel.
-                let mut seen_surfaces: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
-                entries.retain(|e| seen_surfaces.insert(e.surface.clone()));
-                let mut candidates: Vec<String> =
-                    entries.iter().map(|e| e.surface.clone()).collect();
-                // Always include the raw reading (kana) as a candidate.
-                // Insert at a position based on user learning score so that
-                // frequently selected kana forms can outrank kanji entries.
-                if candidates.is_empty() || !candidates.contains(&seg.reading) {
-                    let kana_user = user_scorer.score(&seg.reading, &seg.reading);
-                    let kana_score = kana_user * 2.0 + 0.1; // small base + user learning
-                    let insert_pos = entries
-                        .iter()
-                        .position(|e| score(e) < kana_score)
-                        .unwrap_or(candidates.len());
-                    candidates.insert(insert_pos, seg.reading.clone());
-                }
+                let candidates = Self::rank_candidates(
+                    &user_scorer,
+                    &seg.reading,
+                    seg.candidates.iter().collect(),
+                    |e| {
+                        let base = Self::effective_score_with(&user_scorer, &seg.reading, e);
+                        if Some(e.pos) == dp_pos { base + DP_POS_BONUS } else { base }
+                    },
+                );
                 SegmentState {
                     reading: seg.reading.clone(),
                     start: seg.start,
@@ -1249,6 +1228,53 @@ impl ConversionEngine {
                 }
             })
             .collect()
+    }
+
+    /// Turn a span's dictionary entries into the candidate list shown for it:
+    /// highest `score` first, one entry per surface, and the plain reading
+    /// (kana) inserted where its own learned score places it. Shared by the
+    /// initial conversion and by the re-lookup after a resize, so both rank
+    /// the same way.
+    fn rank_candidates<E: std::borrow::Borrow<DictionaryEntry>>(
+        user_scorer: &UserScorer,
+        reading: &str,
+        mut entries: Vec<E>,
+        score: impl Fn(&DictionaryEntry) -> f64,
+    ) -> Vec<String> {
+        entries.sort_by(|a, b| {
+            score(b.borrow())
+                .partial_cmp(&score(a.borrow()))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        // Dedupe entries by surface — the same kanji surface can
+        // reach us multiple times when IPADIC ships POS variants
+        // (早く is both Noun 7500 and Adverb 3494 for はやく; 苦
+        // is both Noun 3269 and Suffix 1482 for く) or when the
+        // affix-merge synthesizer produces a compound already
+        // present as a whole-word dict entry. Since entries is
+        // already sorted highest-score-first, retaining first
+        // occurrence keeps the best-scored representative. This
+        // MUST run before the kana insert-position calculation
+        // so `entries` and the eventual `candidates` array stay
+        // index-parallel.
+        let mut seen_surfaces: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        entries.retain(|e| seen_surfaces.insert(e.borrow().surface.clone()));
+        let mut candidates: Vec<String> =
+            entries.iter().map(|e| e.borrow().surface.clone()).collect();
+        // Always include the raw reading (kana) as a candidate.
+        // Insert at a position based on user learning score so that
+        // frequently selected kana forms can outrank kanji entries.
+        if candidates.is_empty() || !candidates.iter().any(|c| c == reading) {
+            let kana_user = user_scorer.score(reading, reading);
+            let kana_score = kana_user * 2.0 + 0.1; // small base + user learning
+            let insert_pos = entries
+                .iter()
+                .position(|e| score(e.borrow()) < kana_score)
+                .unwrap_or(candidates.len());
+            candidates.insert(insert_pos, reading.to_string());
+        }
+        candidates
     }
 
     /// Trigger background LLM reranking for the current conversion state.
@@ -1265,7 +1291,7 @@ impl ConversionEngine {
         // and uses the magnitude directly, so repeated selections keep adding
         // weight instead of saturating once the surface reaches rank 0.
         let seg_info: Vec<(String, Vec<(String, f64)>)> = {
-            let user_scorer = self.shared.user_scorer.lock().unwrap_or_else(|e| e.into_inner());
+            let user_scorer = self.shared.user_scorer.lock_recover();
             state
                 .segments
                 .iter()
@@ -1283,7 +1309,7 @@ impl ConversionEngine {
         // engine's surface adjustments) rank the kana spelling first? See
         // KANA_TOP_KEEP_BONUS.
         let dict_kana_top: Vec<bool> = {
-            let dict = self.shared.dictionary.read().unwrap_or_else(|e| e.into_inner());
+            let dict = self.shared.dictionary.read_recover();
             state
                 .segments
                 .iter()
@@ -1310,13 +1336,13 @@ impl ConversionEngine {
         let my_gen = generation.fetch_add(1, Ordering::AcqRel) + 1;
 
         // Clear previous result and mark a pass in flight (cleared when applied).
-        *result_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *result_slot.lock_recover() = None;
         inflight.store(true, Ordering::Relaxed);
 
         thread::spawn(move || {
             // Catch any panics to prevent crashing the IBus process
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut llm = shared.llm.lock().unwrap_or_else(|e| e.into_inner());
+                let mut llm = shared.llm.lock_recover();
                 // Drain any commits that hit us mid-worker and were
                 // deferred by `update_llm_context_or_defer` — Devin
                 // PR #3 #3. Must run before we snapshot context so
@@ -1541,7 +1567,7 @@ impl ConversionEngine {
             }
             match result {
                 Ok(reranked) => {
-                    let mut slot = result_slot.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut slot = result_slot.lock_recover();
                     // Re-check under the slot lock: a trigger could have fired
                     // between the load above and here. Tagging the result with
                     // `my_gen` lets `apply_llm_rerank` drop it silently if it
@@ -1573,7 +1599,7 @@ impl ConversionEngine {
                     // the slot lock (mirror of the Ok arm) so a newer
                     // pass's inflight stays true (Fable-5 review D-group
                     // #14 residue).
-                    let slot = result_slot.lock().unwrap_or_else(|e| e.into_inner());
+                    let slot = result_slot.lock_recover();
                     if generation.load(Ordering::Acquire) == my_gen {
                         inflight.store(false, Ordering::Relaxed);
                     } else {
@@ -1592,7 +1618,7 @@ impl ConversionEngine {
     /// Returns true if candidates were updated.
     pub fn apply_llm_rerank(&mut self) -> bool {
         let reranked = {
-            let mut slot = self.llm_rerank_result.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slot = self.llm_rerank_result.lock_recover();
             slot.take()
         };
 
@@ -1664,7 +1690,7 @@ impl ConversionEngine {
 
     /// Check if LLM reranking results are ready (non-blocking).
     pub fn has_llm_rerank_result(&self) -> bool {
-        self.llm_rerank_result.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        self.llm_rerank_result.lock_recover().is_some()
     }
 
     /// True while a background rerank pass is outstanding (triggered but its
@@ -1690,7 +1716,7 @@ impl ConversionEngine {
     /// (bump + clear slot) but leaves `inflight=true` for the new pass.
     fn invalidate_rerank_state(&self) {
         self.rerank_generation.fetch_add(1, Ordering::AcqRel);
-        *self.llm_rerank_result.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.llm_rerank_result.lock_recover() = None;
         self.rerank_inflight.store(false, Ordering::Relaxed);
     }
 
@@ -1728,9 +1754,7 @@ impl ConversionEngine {
         // Katakana-only surfaces are rarely the desired conversion in normal text.
         // e.g. イイ(いい), テキ(てき), タイ(たい) — demote significantly.
         let all_katakana = !surface.is_empty()
-            && surface.chars().all(|c| {
-                ('\u{30A1}'..='\u{30F6}').contains(&c) || c == 'ー'
-            });
+            && surface.chars().all(|c| is_katakana(c) || c == 'ー');
         if all_katakana && surface != reading {
             return -0.3;
         }
@@ -2130,35 +2154,15 @@ impl ConversionEngine {
             Some(state) => state.segments[idx].reading.clone(),
             None => return,
         };
-        let dict = self.shared.dictionary.read().unwrap_or_else(|e| e.into_inner());
+        let dict = self.shared.dictionary.read_recover();
         // Use candidates_for_unit (not a flat lookup) so a manually resized
         // boundary that glues a particle onto an adjacent word still yields real
         // word candidates instead of collapsing to bare kana.
-        let mut entries = dict.candidates_for_unit(&reading);
-        let user_scorer = self.shared.user_scorer.lock().unwrap_or_else(|e| e.into_inner());
-        entries.sort_by(|a, b| {
-            let score_a = Self::effective_score_with(&user_scorer, &reading, a);
-            let score_b = Self::effective_score_with(&user_scorer, &reading, b);
-            score_b.partial_cmp(&score_a).unwrap_or(std::cmp::Ordering::Equal)
+        let entries = dict.candidates_for_unit(&reading);
+        let user_scorer = self.shared.user_scorer.lock_recover();
+        let candidates = Self::rank_candidates(&user_scorer, &reading, entries, |e| {
+            Self::effective_score_with(&user_scorer, &reading, e)
         });
-        // Dedupe by surface, mirroring build_segment_states. See its
-        // comment for the rationale; MUST run before the kana
-        // insert-position calculation so entries stays index-parallel.
-        let mut seen_surfaces: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        entries.retain(|e| seen_surfaces.insert(e.surface.clone()));
-        let mut candidates: Vec<String> = entries.iter().map(|e| e.surface.clone()).collect();
-        if candidates.is_empty() || !candidates.contains(&reading) {
-            let kana_user = user_scorer.score(&reading, &reading);
-            let kana_score = kana_user * 2.0 + 0.1;
-            let insert_pos = entries
-                .iter()
-                .position(|e| {
-                    Self::effective_score_with(&user_scorer, &reading, e) < kana_score
-                })
-                .unwrap_or(candidates.len());
-            candidates.insert(insert_pos, reading);
-        }
         drop(user_scorer);
         if let Some(state) = self.conversion.as_mut() {
             state.segments[idx].candidates = candidates;
@@ -2188,7 +2192,7 @@ impl ConversionEngine {
             None => return,
         };
         let subs = {
-            let dict = self.shared.dictionary.read().unwrap_or_else(|e| e.into_inner());
+            let dict = self.shared.dictionary.read_recover();
             dict.segment(&reading)
         };
         if subs.len() < 2 {
@@ -2229,6 +2233,7 @@ pub enum EngineAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::chars::contains_kanji;
 
     /// Regression (hermetic): resizing a segment boundary so a particle is
     /// pushed onto an adjacent word must split the pair back into separate
@@ -2241,12 +2246,6 @@ mod tests {
     /// engine through the resize → relookup → split path.
     #[test]
     fn resize_splits_particle_off_adjacent_word() {
-        fn has_kanji(s: &str) -> bool {
-            s.chars().any(|c| {
-                ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c)
-            })
-        }
-
         let mut engine = ConversionEngine::with_shared(SharedCore::new_hermetic());
         for ch in "amegafuru".chars() {
             engine.process_key(ch);
@@ -2274,7 +2273,7 @@ mod tests {
         // particle is its own selectable segment.
         let verb = segs.last().unwrap();
         assert!(
-            verb.candidates.iter().any(|c| has_kanji(c)),
+            verb.candidates.iter().any(|c| contains_kanji(c)),
             "verb segment '{}' offered no word candidate: {:?}",
             verb.reading,
             verb.candidates,
@@ -2398,8 +2397,7 @@ mod tests {
             let scorer = engine
                 .shared
                 .user_scorer
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_recover();
             assert_eq!(
                 scorer.lookup_segmentation(&learned_kana),
                 Some(learned_boundaries.as_slice()),
@@ -2429,8 +2427,7 @@ mod tests {
         let scorer = engine
             .shared
             .user_scorer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_recover();
         assert_eq!(
             scorer.lookup_segmentation(&learned_kana),
             Some(learned_boundaries.as_slice()),
@@ -2556,7 +2553,7 @@ mod tests {
         // Tag it with the current generation so the epoch gate lets it
         // through — the alignment guard is what's under test here.
         let cur_gen = engine.rerank_generation();
-        *engine.llm_rerank_result.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+        *engine.llm_rerank_result.lock_recover() = Some((
             cur_gen,
             vec![(
                 "ZZ-bogus-reading".to_string(),
@@ -2672,7 +2669,7 @@ mod tests {
             .iter()
             .map(|r| (r.clone(), vec![r.clone()]))
             .collect();
-        *engine.llm_rerank_result.lock().unwrap_or_else(|e| e.into_inner()) =
+        *engine.llm_rerank_result.lock_recover() =
             Some((stale_gen, fake_result));
         engine.rerank_inflight.store(true, Ordering::Relaxed);
 
@@ -2729,7 +2726,7 @@ mod tests {
             .iter()
             .map(|r| (r.clone(), vec![r.clone()]))
             .collect();
-        *engine.llm_rerank_result.lock().unwrap_or_else(|e| e.into_inner()) =
+        *engine.llm_rerank_result.lock_recover() =
             Some((pre_commit_gen, stale));
 
         assert!(
@@ -2757,7 +2754,7 @@ mod tests {
             let top1_after = |n: u32| -> String {
                 let shared = SharedCore::new_hermetic();
                 {
-                    let mut user = shared.user_scorer.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut user = shared.user_scorer.lock_recover();
                     for _ in 0..n {
                         user.record(reading, target).unwrap();
                     }
@@ -2987,9 +2984,7 @@ mod tests {
         }
         let state = engine.start_conversion().expect("start_conversion returned None");
         let has_kanji = state.segments.iter().any(|s| {
-            s.candidates.iter().any(|c| {
-                c.chars().any(|ch| ('\u{4E00}'..='\u{9FFF}').contains(&ch))
-            })
+            s.candidates.iter().any(|c| contains_kanji(c))
         });
         assert!(
             has_kanji,
@@ -3152,7 +3147,7 @@ mod tests {
         // Verify that the filter generates multi-merge alternatives
         // (merging non-overlapping segment pairs simultaneously)
         let engine = ConversionEngine::new();
-        let dict = engine.shared.dictionary.read().unwrap_or_else(|e| e.into_inner());
+        let dict = engine.shared.dictionary.read_recover();
 
         let base = vec![
             Segment {
@@ -3640,8 +3635,7 @@ mod tests {
             .collect();
         let result = engine
             .llm_rerank_result
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_recover();
         let result = result.as_ref().expect("result should be populated");
         let segments = &result.1;
         assert_eq!(

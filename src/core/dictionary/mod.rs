@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use trie::Trie;
 
+use crate::core::chars::{contains_kanji, is_kanji, is_katakana};
 use crate::core::store::DictStore;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +30,23 @@ pub struct DictionaryEntry {
     pub pos: PartOfSpeech,
     /// Frequency score (higher = more common)
     pub frequency: u32,
+}
+
+/// Frequency given to a word the user registers from either frontend's
+/// register dialog: high enough to rank above most built-in homographs.
+pub const USER_WORD_FREQUENCY: u32 = 8000;
+
+impl DictionaryEntry {
+    /// A word registered by the user (IBus menu or Fcitx5 dialog). The
+    /// dialogs take no part of speech, so it is stored as a Noun.
+    pub fn user_word(reading: impl Into<String>, surface: impl Into<String>) -> Self {
+        Self {
+            reading: reading.into(),
+            surface: surface.into(),
+            pos: PartOfSpeech::Noun,
+            frequency: USER_WORD_FREQUENCY,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1149,14 +1167,7 @@ impl Dictionary {
         // bunsetsu boundary; Devin PR #6 6th round #1).
         if matches!(dominant, Some(PartOfSpeech::Adjective)) {
             const ADJ_RECLASS_SUFFIX_MIN: u32 = 2000;
-            let top_suffix_freq = seg
-                .candidates
-                .iter()
-                .filter(|e| e.pos == PartOfSpeech::Suffix)
-                .map(|e| e.frequency)
-                .max()
-                .unwrap_or(0);
-            if top_suffix_freq < ADJ_RECLASS_SUFFIX_MIN {
+            if Self::top_frequency_of(seg, PartOfSpeech::Suffix) < ADJ_RECLASS_SUFFIX_MIN {
                 return dominant;
             }
         }
@@ -1192,14 +1203,9 @@ impl Dictionary {
                 }
                 Some(PartOfSpeech::Adjective) | Some(PartOfSpeech::Verb) => {
                     const PREFIX_PROTECT_SUFFIX_MAX: u32 = 3000;
-                    let top_suffix_freq = seg
-                        .candidates
-                        .iter()
-                        .filter(|e| e.pos == PartOfSpeech::Suffix)
-                        .map(|e| e.frequency)
-                        .max()
-                        .unwrap_or(0);
-                    if top_suffix_freq < PREFIX_PROTECT_SUFFIX_MAX {
+                    if Self::top_frequency_of(seg, PartOfSpeech::Suffix)
+                        < PREFIX_PROTECT_SUFFIX_MAX
+                    {
                         return dominant;
                     }
                     // Suffix is strong enough that the (Noun, Suffix)
@@ -1235,24 +1241,24 @@ impl Dictionary {
         Some(PartOfSpeech::Suffix)
     }
 
+    /// Highest frequency among the segment's candidates of `pos`, or 0 when
+    /// it has none.
+    fn top_frequency_of(seg: &Segment, pos: PartOfSpeech) -> u32 {
+        seg.candidates
+            .iter()
+            .filter(|e| e.pos == pos)
+            .map(|e| e.frequency)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// True when the segment's Particle candidate is dramatically stronger
     /// than its Suffix candidate — the ratio ≥ 3 filters だけ (9713 vs 2574,
     /// ×3.77) while leaving か (7424 vs 5054, ×1.47) and かい (4582 vs 3704,
     /// ×1.24) firing as before.
     fn particle_dominates_suffix(seg: &Segment) -> bool {
-        let mut top_particle = 0u32;
-        let mut top_suffix = 0u32;
-        for e in &seg.candidates {
-            match e.pos {
-                PartOfSpeech::Particle if e.frequency > top_particle => {
-                    top_particle = e.frequency;
-                }
-                PartOfSpeech::Suffix if e.frequency > top_suffix => {
-                    top_suffix = e.frequency;
-                }
-                _ => {}
-            }
-        }
+        let top_particle = Self::top_frequency_of(seg, PartOfSpeech::Particle);
+        let top_suffix = Self::top_frequency_of(seg, PartOfSpeech::Suffix);
         top_particle >= 6000 && top_suffix > 0 && top_particle >= top_suffix * 3
     }
 
@@ -1949,6 +1955,31 @@ impl Dictionary {
         self.lookup(reading).iter().any(|e| e.surface == surface)
     }
 
+    /// Frequency of the loaded (reading, surface, pos) entry — after
+    /// PRIORITY_OVERRIDES — or the highest one if it was loaded twice.
+    fn loaded_frequency(&self, reading: &str, surface: &str, pos: PartOfSpeech) -> Option<u32> {
+        self.lookup(reading)
+            .iter()
+            .filter(|e| e.surface == surface && e.pos == pos)
+            .map(|e| e.frequency)
+            .max()
+    }
+
+    /// Add synthesized (reading, surface, pos, frequency) forms, skipping any
+    /// pair that is already in the dictionary. The generators collect first
+    /// and add here because `add_entry` needs `&mut self`.
+    fn add_generated_entries(
+        &mut self,
+        generated: impl IntoIterator<Item = (String, String, PartOfSpeech, u32)>,
+    ) {
+        for (reading, surface, pos, frequency) in generated {
+            if self.has_entry(&reading, &surface) {
+                continue;
+            }
+            self.add_entry(DictionaryEntry { reading, surface, pos, frequency });
+        }
+    }
+
     fn load_builtin(&mut self) {
         let overrides: std::collections::HashMap<(&str, &str), u32> = PRIORITY_OVERRIDES
             .iter()
@@ -1986,7 +2017,7 @@ impl Dictionary {
             ) {
                 continue;
             }
-            if !surface_contains_kanji(surface) {
+            if !contains_kanji(surface) {
                 continue;
             }
             max_kanji_freq
@@ -2075,7 +2106,7 @@ impl Dictionary {
         const NEG_FORMS: &[&str] = &["ない", "なければ", "なかった", "なくて"];
         let mut generated: Vec<(String, String, u32)> = Vec::new();
         for &(reading, surface, pos, _) in builtin_dict::BUILTIN_ENTRIES {
-            if pos != PartOfSpeech::Verb || !surface_contains_kanji(surface) {
+            if pos != PartOfSpeech::Verb || !contains_kanji(surface) {
                 continue;
             }
             let (Some(read_stem), Some(surf_stem)) =
@@ -2083,16 +2114,10 @@ impl Dictionary {
             else {
                 continue;
             };
-            if read_stem.is_empty() || !surface_contains_kanji(surf_stem) {
+            if read_stem.is_empty() || !contains_kanji(surf_stem) {
                 continue;
             }
-            let Some(freq) = self
-                .lookup(reading)
-                .iter()
-                .filter(|e| e.surface == surface && e.pos == PartOfSpeech::Verb)
-                .map(|e| e.frequency)
-                .max()
-            else {
+            let Some(freq) = self.loaded_frequency(reading, surface, PartOfSpeech::Verb) else {
                 continue;
             };
             for form in FORMS {
@@ -2130,17 +2155,11 @@ impl Dictionary {
                 generated.push((format!("こ{form}"), format!("来{form}"), freq));
             }
         }
-        for (reading, surface, frequency) in generated {
-            if self.has_entry(&reading, &surface) {
-                continue;
-            }
-            self.add_entry(DictionaryEntry {
-                reading,
-                surface,
-                pos: PartOfSpeech::Verb,
-                frequency,
-            });
-        }
+        self.add_generated_entries(
+            generated
+                .into_iter()
+                .map(|(reading, surface, frequency)| (reading, surface, PartOfSpeech::Verb, frequency)),
+        );
     }
 
     /// Synthesize the 連用形 family (~く / ~くて / ~くない / 名詞形 ~さ) for
@@ -2161,16 +2180,11 @@ impl Dictionary {
         // Collect first: add_entry needs &mut self.
         let mut generated: Vec<(String, String, PartOfSpeech, u32)> = Vec::new();
         for &(reading, surface, pos, _) in builtin_dict::BUILTIN_ENTRIES {
-            if pos != PartOfSpeech::Adjective || !surface_contains_kanji(surface) {
+            if pos != PartOfSpeech::Adjective || !contains_kanji(surface) {
                 continue;
             }
             // Loaded frequency, so PRIORITY_OVERRIDES on the base form carry over.
-            let Some(freq) = self
-                .lookup(reading)
-                .iter()
-                .filter(|e| e.surface == surface && e.pos == PartOfSpeech::Adjective)
-                .map(|e| e.frequency)
-                .max()
+            let Some(freq) = self.loaded_frequency(reading, surface, PartOfSpeech::Adjective)
             else {
                 continue;
             };
@@ -2201,17 +2215,7 @@ impl Dictionary {
                 }
             }
         }
-        for (reading, surface, pos, frequency) in generated {
-            if self.has_entry(&reading, &surface) {
-                continue;
-            }
-            self.add_entry(DictionaryEntry {
-                reading,
-                surface,
-                pos,
-                frequency,
-            });
-        }
+        self.add_generated_entries(generated);
     }
 
     /// Load emoji entries from the embedded TSV data.
@@ -2870,22 +2874,16 @@ fn segment_cost(char_len: usize, frequency: u32) -> f64 {
     (char_len as f64) * -(frequency as f64).ln() + 1.0
 }
 
-fn surface_contains_kanji(surface: &str) -> bool {
-    surface.chars().any(|c| {
-        ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c)
-    })
-}
-
 /// Katakana-dominant surface: contains at least one katakana codepoint and no
 /// kanji. Both pure katakana (ツクる) and mixed kata+hiragana suffix (ツクった)
 /// match; kanji+katakana mixes (e.g., 挿ハサむ, hypothetical) do not.
 fn is_kata_dominant(surface: &str) -> bool {
     let mut has_kata = false;
     for c in surface.chars() {
-        if ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c) {
+        if is_kanji(c) {
             return false;
         }
-        if ('\u{30A1}'..='\u{30F6}').contains(&c) {
+        if is_katakana(c) {
             has_kata = true;
         }
     }
@@ -2918,7 +2916,7 @@ fn collect_verb_stems(
         if !VERB_BASE_KANA.contains(&last) {
             continue;
         }
-        if !surface_contains_kanji(surface) {
+        if !contains_kanji(surface) {
             continue;
         }
         let read_stem = &reading[..reading.len() - last.len_utf8()];
@@ -3510,7 +3508,7 @@ mod tests {
             let last_kanji_pos = results
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| surface_contains_kanji(&e.surface))
+                .filter(|(_, e)| contains_kanji(&e.surface))
                 .map(|(i, _)| i)
                 .max();
             if let (Some(k), Some(last_k)) = (kata_pos, last_kanji_pos) {
@@ -4096,7 +4094,7 @@ mod tests {
                 let mut best = 0.0_f64;
                 for e in entries {
                     if r.len() == reading.len() - 'て'.len_utf8()
-                        && surface_contains_kanji(&e.surface)
+                        && contains_kanji(&e.surface)
                     {
                         best = best.max(0.455);
                     }

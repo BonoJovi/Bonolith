@@ -404,8 +404,7 @@ pub fn dispatch_key(
     // swallowed while the IME is on but idle.
     if keyval == KEY_ESCAPE {
         if *converting || !engine.preedit().is_empty() {
-            engine.reset();
-            engine.clear_conversion();
+            engine.discard_input();
             *converting = false;
             return KeyOutcome::cleared();
         }

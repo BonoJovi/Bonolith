@@ -28,6 +28,7 @@ use std::sync::Mutex;
 use rusqlite::{params, Connection};
 
 use crate::core::dictionary::{DictionaryEntry, PartOfSpeech};
+use crate::sync::MutexRecover;
 
 /// Hard cap on `user_segmentations` rows. Segmentations use the whole
 /// kana as the key, so a heavy long-form typing habit adds a permanent
@@ -49,7 +50,7 @@ const MIGRATION_FLAG: &str = "legacy_json_migrated";
 
 pub struct DictStore {
     /// SQLite connection guarded behind a Mutex. Poison recovery via
-    /// `unwrap_or_else(|e| e.into_inner())` is safe here: rusqlite protects
+    /// `lock_recover()` (see `crate::sync`) is safe here: rusqlite protects
     /// the in-progress statement itself, so any panic that poisoned the
     /// lock left the connection either at a statement boundary or ended
     /// its transaction cleanly; retrying is preferable to letting a
@@ -129,7 +130,7 @@ impl DictStore {
     }
 
     fn init_schema(&self) -> io::Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock_recover();
         conn.execute_batch(
             "BEGIN;
              CREATE TABLE IF NOT EXISTS meta (
@@ -187,10 +188,10 @@ impl DictStore {
             return self.recover_stale_jsons(dict_json, scores_json);
         }
 
-        let entries = read_legacy_dict_json(dict_json)?;
-        let scores = read_legacy_scores_json(scores_json)?;
+        let entries = read_legacy_json::<Vec<DictionaryEntry>>(dict_json)?;
+        let scores = read_legacy_json::<HashMap<String, u32>>(scores_json)?;
 
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock_recover();
         let tx = conn.transaction().map_err(sqlite_to_io)?;
         for entry in &entries {
             tx.execute(
@@ -265,17 +266,17 @@ impl DictStore {
         }
 
         let entries = if dict_existed {
-            read_legacy_dict_json(dict_json)?
+            read_legacy_json::<Vec<DictionaryEntry>>(dict_json)?
         } else {
             Vec::new()
         };
         let scores = if scores_existed {
-            read_legacy_scores_json(scores_json)?
+            read_legacy_json::<HashMap<String, u32>>(scores_json)?
         } else {
             HashMap::new()
         };
 
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock_recover();
         let tx = conn.transaction().map_err(sqlite_to_io)?;
 
         let mut entries_added: usize = 0;
@@ -356,7 +357,7 @@ impl DictStore {
     }
 
     fn is_migrated(&self) -> io::Result<bool> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock_recover();
         let val: Option<String> = conn
             .query_row(
                 "SELECT value FROM meta WHERE key = ?1",
@@ -368,7 +369,7 @@ impl DictStore {
     }
 
     pub fn load_user_entries(&self) -> io::Result<Vec<DictionaryEntry>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock_recover();
         let mut stmt = conn
             .prepare("SELECT reading, surface, pos, frequency FROM user_entries")
             .map_err(sqlite_to_io)?;
@@ -396,7 +397,7 @@ impl DictStore {
     }
 
     pub fn upsert_user_entry(&self, entry: &DictionaryEntry) -> io::Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock_recover();
         conn.execute(
             "INSERT INTO user_entries (reading, surface, pos, frequency)
              VALUES (?1, ?2, ?3, ?4)
@@ -415,7 +416,7 @@ impl DictStore {
     }
 
     pub fn remove_user_entry(&self, reading: &str, surface: &str) -> io::Result<usize> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock_recover();
         let n = conn
             .execute(
                 "DELETE FROM user_entries WHERE reading = ?1 AND surface = ?2",
@@ -443,7 +444,7 @@ impl DictStore {
         old_surface: &str,
         new_entry: &DictionaryEntry,
     ) -> io::Result<usize> {
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock_recover();
         let tx = conn.transaction().map_err(sqlite_to_io)?;
         let removed = tx
             .execute(
@@ -470,7 +471,7 @@ impl DictStore {
     }
 
     pub fn clear_user_scores(&self) -> io::Result<usize> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock_recover();
         let n = conn
             .execute("DELETE FROM user_scores", [])
             .map_err(sqlite_to_io)?;
@@ -486,7 +487,7 @@ impl DictStore {
     /// UserScorer stayed populated because the early-return skipped
     /// the memory clear.
     pub fn clear_all_user_learning(&self) -> io::Result<usize> {
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock_recover();
         let tx = conn.transaction().map_err(sqlite_to_io)?;
         let scores = tx
             .execute("DELETE FROM user_scores", [])
@@ -499,7 +500,7 @@ impl DictStore {
     }
 
     pub fn load_user_scores(&self) -> io::Result<HashMap<String, u32>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock_recover();
         let mut stmt = conn
             .prepare("SELECT reading, surface, count FROM user_scores")
             .map_err(sqlite_to_io)?;
@@ -523,7 +524,7 @@ impl DictStore {
     /// single transaction. Used by FFI flows that operate via
     /// `Dictionary::replace_user_entries`.
     pub fn replace_all_user_entries(&self, entries: &[DictionaryEntry]) -> io::Result<()> {
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock_recover();
         let tx = conn.transaction().map_err(sqlite_to_io)?;
         tx.execute("DELETE FROM user_entries", [])
             .map_err(sqlite_to_io)?;
@@ -559,7 +560,7 @@ impl DictStore {
         reading: &str,
         surface: &str,
     ) -> io::Result<Vec<(String, String)>> {
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock_recover();
         // Single transaction: UPSERT + cap enforcement. Devin PR #4
         // review #5 — the prior split into auto-committed statements
         // let another process's increment slip between the eviction
@@ -617,7 +618,7 @@ impl DictStore {
         kana: &str,
         boundaries: &[usize],
     ) -> io::Result<Vec<String>> {
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock_recover();
         let serialised = encode_boundaries(boundaries);
         // Single transaction: UPSERT + cap enforcement (Devin PR #4
         // review #5 — same rationale as increment_score).
@@ -654,7 +655,7 @@ impl DictStore {
     /// the row (Devin PR #7 [R2-8]); also useful as a diagnostic hook
     /// for future eviction observability work.
     pub fn segmentation_count(&self, kana: &str) -> io::Result<Option<u32>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock_recover();
         let mut stmt = conn
             .prepare("SELECT count FROM user_segmentations WHERE kana = ?1")
             .map_err(sqlite_to_io)?;
@@ -669,7 +670,7 @@ impl DictStore {
     /// converges back to the DP default — see `ConversionEngine::start_conversion`
     /// self-cleaning). No error if the row is absent.
     pub fn forget_segmentation(&self, kana: &str) -> io::Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock_recover();
         conn.execute(
             "DELETE FROM user_segmentations WHERE kana = ?1",
             params![kana],
@@ -784,7 +785,7 @@ impl DictStore {
     /// at UserScorer startup; subsequent updates go through
     /// `record_segmentation`.
     pub fn load_user_segmentations(&self) -> io::Result<HashMap<String, Vec<usize>>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock_recover();
         let mut stmt = conn
             .prepare("SELECT kana, boundaries FROM user_segmentations")
             .map_err(sqlite_to_io)?;
@@ -835,7 +836,7 @@ impl DictStore {
     }
 
     pub fn clear_user_segmentations(&self) -> io::Result<usize> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock_recover();
         let n = conn
             .execute("DELETE FROM user_segmentations", [])
             .map_err(sqlite_to_io)?;
@@ -864,18 +865,11 @@ fn decode_boundaries(s: &str) -> Option<Vec<usize>> {
     s.split(',').map(|p| p.parse().ok()).collect()
 }
 
-fn read_legacy_dict_json(path: &Path) -> io::Result<Vec<DictionaryEntry>> {
+/// Read one of the pre-SQLite JSON files (`user_dict.json`,
+/// `user_scores.json`). A missing file reads as empty.
+fn read_legacy_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
     if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let data = fs::read_to_string(path)?;
-    serde_json::from_str(&data)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
-
-fn read_legacy_scores_json(path: &Path) -> io::Result<HashMap<String, u32>> {
-    if !path.exists() {
-        return Ok(HashMap::new());
+        return Ok(T::default());
     }
     let data = fs::read_to_string(path)?;
     serde_json::from_str(&data)
