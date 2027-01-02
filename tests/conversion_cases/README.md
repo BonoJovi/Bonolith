@@ -29,7 +29,7 @@ v2.x 開発で使用する。
 | `notes` | string | | 補足説明 |
 | `date_collected` | string | ✅ | `YYYY-MM-DD` |
 | `bonolith_version` | string | | 計測時のバージョン |
-| `source` | enum | | `generated` / `user_reported` / `captured` |
+| `source` | enum | | `generated` / `user_reported` / `captured` / `regression` (修正した誤変換の回帰防止) / `user_dict` (ユーザ辞書で補っていた語を既定に昇格) |
 
 ## カテゴリ定義
 
@@ -59,7 +59,7 @@ v2.x 開発で使用する。
 
 `BONOLITH_LOG_CONVERSIONS=1` 環境変数で Bonolith を起動すると、
 `~/.local/share/bonolith/conversions.jsonl` に commit 時の変換を記録する。
-後で `scripts/curate_cases.sh` で対話的に評価用ケースへ昇格させる。
+後で `scripts/curate_cases.py` で対話的に評価用ケースへ昇格させる。
 
 **プライバシー注意**: ランタイムキャプチャは確定したテキストを生で記録する。
 パスワード入力やプライベートな文章を含む可能性があるため、

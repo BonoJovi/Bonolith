@@ -1,3 +1,7 @@
+---
+description: Release checklist for Bonolith. Use when bumping the version, preparing a release commit or creating a release tag.
+---
+
 # Release Workflow
 
 Release checklist for Bonolith. Run this before creating a release tag.
@@ -23,8 +27,13 @@ grep -n "X.Y.Z" Cargo.toml README.md data/bonolith.xml fcitx5/bonolith-addon.con
 
 ```bash
 cargo build --release
-cargo test
+cargo test --release
+.claude/hooks/run-checks.sh   # clippy, tests, FFI header, Fcitx5 addon, docs and versions
 ```
+
+Run the checks only after `cargo build --release`: the docs check compares
+the six files and `Cargo.lock` with `Cargo.toml`, and the lock file is still
+on the old version until the build rewrites it.
 
 `cargo build` regenerates `Cargo.lock` with the new version — it must be
 committed alongside the other bumps in step 3, otherwise `git status`
