@@ -91,6 +91,31 @@ def prompt(label: str, default: str = "", choices: list[str] | None = None) -> s
         return val
 
 
+def prompt_readings(kana: str, expected: list[str], segments: list[dict]) -> list[str]:
+    """Ask for the hiragana reading of each expected segment.
+
+    The conversion-quality harness requires `expected_readings`, aligned 1:1
+    with `expected` and joining back to `input_hiragana`, to derive the
+    expected bunsetsu boundaries. The captured segmentation is offered as the
+    default only when it has the same number of segments, since Bonolith's
+    own split may differ from the correct one.
+    """
+    logged = [s.get("reading", "") for s in segments]
+    default = " ".join(logged) if len(logged) == len(expected) and "".join(logged) == kana else ""
+    while True:
+        readings = prompt(
+            f"expected_readings (hiragana per segment, space-separated; joined must be {kana!r})",
+            default=default,
+        ).split()
+        if len(readings) != len(expected):
+            print(f"  -> need {len(expected)} reading(s), one per expected segment; got {len(readings)}")
+            continue
+        if "".join(readings) != kana:
+            print(f"  -> readings join to {''.join(readings)!r}, not {kana!r}")
+            continue
+        return readings
+
+
 def curate_entry(entry: dict) -> dict | None:
     print("\n" + "=" * 60)
     print(f"kana:      {entry.get('kana', '')}")
@@ -109,8 +134,10 @@ def curate_entry(entry: dict) -> dict | None:
     if action == "s":
         return None
 
+    kana = entry.get("kana", "")
     expected_str = prompt('expected (space-separated segments, e.g. "今日は いい 天気")')
     expected = expected_str.split()
+    expected_readings = prompt_readings(kana, expected, entry.get("segments", []))
     category = prompt("category", default="word_choice", choices=CATEGORIES)
     subcategory = prompt("subcategory (free text, optional)", default="-")
     pos_solvable = prompt("pos_solvable", default="partial", choices=POS_SOLVABLE)
@@ -119,8 +146,9 @@ def curate_entry(entry: dict) -> dict | None:
 
     return {
         "id": next_case_id(),
-        "input_hiragana": entry.get("kana", ""),
+        "input_hiragana": kana,
         "expected": expected,
+        "expected_readings": expected_readings,
         "actual": [s.get("selected", "") for s in entry.get("segments", [])],
         "category": category,
         "subcategory": "" if subcategory == "-" else subcategory,
