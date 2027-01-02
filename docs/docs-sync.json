@@ -1,0 +1,25 @@
+{
+  "docs": ["**/*.md"],
+  "exclude": [
+    ".claude/**",
+    ".ai-context/**",
+    "work/**"
+  ],
+  "paths": {
+    "prefixes": ["src/", "scripts/", "fcitx5/", "data/", "tests/", "docs/", ".github/", ".claude/"],
+    "extensions": ["rs", "sh", "py", "h", "cpp", "xml", "conf", "txt", "json", "jsonl", "md", "yml", "service", "tsv"],
+    "ignore": {}
+  },
+  "values": [{
+    "name": "version",
+    "source": { "file": "Cargo.toml", "regex": "^version = \"([^\"]+)\"" },
+    "docs": [
+      { "files": "README.md", "regex": "badge/Version-([0-9][0-9A-Za-z.-]*?)-blue" },
+      { "files": "CLAUDE.md", "regex": "^- \\*\\*Version\\*\\*: v(\\S+)" },
+      { "files": "data/bonolith.xml", "regex": "<version>([^<]+)</version>" },
+      { "files": "fcitx5/bonolith-addon.conf", "regex": "^Version=(\\S+)" },
+      { "files": "fcitx5/CMakeLists.txt", "regex": "project\\(fcitx5-bonolith VERSION ([^ )]+)" },
+      { "files": "Cargo.lock", "regex": "^name = \"bonolith\"\\nversion = \"([^\"]+)\"" }
+    ]
+  }]
+}

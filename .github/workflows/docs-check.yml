@@ -1,0 +1,32 @@
+name: Docs Check
+
+# Checks that the documentation still matches the code: links, file paths,
+# and the version sextet (Cargo.toml, Cargo.lock, README.md, CLAUDE.md,
+# data/bonolith.xml, fcitx5/bonolith-addon.conf, fcitx5/CMakeLists.txt).
+# The checker and its rules: .claude/skills/docs-sync/ and docs/docs-sync.json.
+# The same check runs at the end of every Claude Code turn (.claude/checks.conf).
+
+on:
+  pull_request:
+    branches: [ "main", "dev" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check docs against the code
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check docs
+        run: python3 .claude/skills/docs-sync/scripts/docs_check.py check
+
+      - name: Check the FFI header against src/ffi.rs
+        run: python3 scripts/check_ffi_header.py
+
+      - name: Check the conversion cases against their schema
+        run: python3 scripts/check_conversion_cases.py

@@ -1,3 +1,7 @@
+---
+description: Release checklist for Bonolith. Use when bumping the version, preparing a release commit or creating a release tag.
+---
+
 # Release Workflow
 
 Release checklist for Bonolith. Run this before creating a release tag.
@@ -14,16 +18,20 @@ Update version in ALL 6 files simultaneously:
 - `fcitx5/CMakeLists.txt` → `project(fcitx5-bonolith VERSION X.Y.Z)`
 - `CLAUDE.md` → `- **Version**: vX.Y.Z`
 
-Verify all updated:
+Verify all updated (the docs check compares all six, and `Cargo.lock` once
+step 2 has rebuilt it, against `Cargo.toml`; it also runs at the end of every
+Claude Code turn):
 ```bash
 grep -n "X.Y.Z" Cargo.toml README.md data/bonolith.xml fcitx5/bonolith-addon.conf fcitx5/CMakeLists.txt CLAUDE.md
+python3 .claude/skills/docs-sync/scripts/docs_check.py
 ```
 
 ### 2. Build & Test
 
 ```bash
 cargo build --release
-cargo test
+cargo test --release
+.claude/hooks/run-checks.sh   # clippy, tests, FFI header, Fcitx5 addon, docs and versions
 ```
 
 `cargo build` regenerates `Cargo.lock` with the new version — it must be
