@@ -7,6 +7,8 @@
 #   run-checks.sh --baseline   SessionStart hook: take committed code as passed,
 #                              so a session that changes nothing runs nothing
 #
+# A suite that exits 77 is skipped: it is recorded neither as passed nor as failed.
+#
 # Results are kept in .git/claude-checks: NAME.passed and NAME.failed hold a hash of
 # the suite's files and definition, NAME.log the output. Hashing the files, rather than watching
 # the Edit tool, also catches changes made through shell commands.
@@ -66,7 +68,15 @@ done
 
 failed=()
 for name in "${!pid[@]}"; do
-    if wait "${pid[$name]}"; then
+    wait "${pid[$name]}"
+    code=$?
+    if [[ $code == 77 ]]; then
+        # Skipped (for example a build that is not configured here): neither
+        # passed nor failed, so it runs again next time.
+        : >"$state/$name.passed"
+        : >"$state/$name.failed"
+        [[ $mode == stop ]] || echo "$name: skipped ($(tail -n 1 "$state/$name.log"))"
+    elif [[ $code == 0 ]]; then
         # The hash from before the run: an edit made meanwhile stays unverified.
         echo "${before[$name]}" >"$state/$name.passed"
         : >"$state/$name.failed"

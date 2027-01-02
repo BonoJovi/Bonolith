@@ -18,6 +18,8 @@ Claude remembering them.
 - Nothing relevant changed since the last pass: runs nothing.
 - Something changed: runs the matching suites in parallel. On failure Claude gets
   the end of the output and continues working.
+- A suite that exits 77 counts as skipped, not passed, so it runs again next turn
+  (used for a build that is not configured on this machine).
 - Same files still failing: does not run or block again, only shows a warning, so
   Claude can stop and explain. The next change runs the checks again.
 

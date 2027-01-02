@@ -168,7 +168,7 @@ class Checker:
         ignore = settings.get("ignore", {})
         prefix = "|".join(re.escape(p) for p in settings["prefixes"])
         extension = "|".join(re.escape(e) for e in settings["extensions"])
-        regex = re.compile(rf"(?<![\w/.~-])((?:{prefix})[\w./-]*\.(?:{extension}))\b")
+        regex = re.compile(rf"(?<![\w/.~-])(?:\./)?((?:{prefix})[\w./-]*\.(?:{extension}))\b")
         for doc in self.docs:
             for number, line in enumerate(self.repo.text(doc).split("\n"), 1):
                 for path in regex.findall(line):
