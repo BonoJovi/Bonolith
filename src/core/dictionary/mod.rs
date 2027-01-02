@@ -491,6 +491,29 @@ fn dp_backtrack(
     boundaries
 }
 
+/// Whether the next two segments read as a locative particle (に / で)
+/// followed by an existential verb (いる / ある in any conjugation), i.e. the
+/// tail of an "X is at Y" location sentence.
+fn followed_by_existential_bunsetsu(next: Option<&Segment>, after_next: Option<&Segment>) -> bool {
+    let (Some(next), Some(after_next)) = (next, after_next) else {
+        return false;
+    };
+    let next_is_locative_particle = next.candidates.first().is_some_and(|e| {
+        e.pos == PartOfSpeech::Particle && matches!(e.surface.as_str(), "に" | "で")
+    });
+    // Match on the segment's READING (kana) rather than
+    // top surface: IPADIC lists each conjugation as a
+    // distinct entry, and past/negative/polite forms
+    // (居た, いない, いました, あった, ありません…) often
+    // lose the top slot to a homophone (いない → 以内
+    // Noun 7631, いた → 板 Noun, etc.). Fable-5 bug_004:
+    // the original surface-whitelist only caught
+    // present-tense forms, so こどもがまえにいた still
+    // fused into 子供構えにいた. The reading string is
+    // stable across all IPADIC conjugations.
+    next_is_locative_particle && is_existential_reading(&after_next.reading)
+}
+
 /// How two adjacent segments merge in `merge_affix_compounds`, decided by
 /// their (effective) parts of speech.
 struct AffixMerge {
@@ -1085,9 +1108,10 @@ impl Dictionary {
         // the がき→物書き Noun+Suffix rebuild firing.
         const CONTENT_RUNNER_UP_MIN: u32 = 4500;
         let mut out: Vec<Segment> = Vec::with_capacity(segs.len());
-        for i in 0..segs.len() {
-            let seg = &segs[i];
-            let chars: Vec<char> = seg.reading.chars().collect();
+        for (i, seg) in segs.iter().enumerate() {
+            let char_len = seg.reading.chars().count();
+            let is_suffix_dominant =
+                matches!(Self::dominant_pos(seg), Some(PartOfSpeech::Suffix));
             // 3+ char particle+predicate case: がよい (Suffix 通い 2769)
             // whose head が is a strong Particle and whose tail よい is
             // dominantly a predicate (良い Adjective 9158). A learning
@@ -1109,64 +1133,17 @@ impl Dictionary {
             // compound. Action-verb tails (…+に+する, …+を+とる) keep
             // the compound intact so 基本構えにする / 防御構えをとる
             // still fuse.
-            let followed_by_existential_bunsetsu = segs
-                .get(i + 1)
-                .zip(segs.get(i + 2))
-                .map_or(false, |(nx, nx2)| {
-                    let nx_top = nx.candidates.first();
-                    let nx_is_locative_particle = nx_top
-                        .map_or(false, |e| {
-                            e.pos == PartOfSpeech::Particle
-                                && matches!(e.surface.as_str(), "に" | "で")
-                        });
-                    // Match on the segment's READING (kana) rather than
-                    // top surface: IPADIC lists each conjugation as a
-                    // distinct entry, and past/negative/polite forms
-                    // (居た, いない, いました, あった, ありません…) often
-                    // lose the top slot to a homophone (いない → 以内
-                    // Noun 7631, いた → 板 Noun, etc.). Fable-5 bug_004:
-                    // the original surface-whitelist only caught
-                    // present-tense forms, so こどもがまえにいた still
-                    // fused into 子供構えにいた. The reading string is
-                    // stable across all IPADIC conjugations.
-                    let nx2_is_existence_verb =
-                        is_existential_reading(&nx2.reading);
-                    nx_is_locative_particle && nx2_is_existence_verb
-                });
-            if chars.len() >= 3
-                && matches!(Self::dominant_pos(seg), Some(PartOfSpeech::Suffix))
+            if char_len >= 3
+                && is_suffix_dominant
                 && (Self::tail_dominant_is_predicate(seg, self)
-                    || followed_by_existential_bunsetsu)
+                    || followed_by_existential_bunsetsu(segs.get(i + 1), segs.get(i + 2)))
+                && let Some((head, tail)) = self.split_off_first_char(seg)
             {
-                let head_reading = chars[0].to_string();
-                let tail_reading: String = chars[1..].iter().collect();
-                let head_cands: Vec<DictionaryEntry> =
-                    self.lookup(&head_reading).into_iter().cloned().collect();
-                let tail_cands: Vec<DictionaryEntry> =
-                    self.lookup(&tail_reading).into_iter().cloned().collect();
-                if !head_cands.is_empty() && !tail_cands.is_empty() {
-                    let head_start = seg.start;
-                    let tail_char_len = chars.len() - 1;
-                    out.push(Segment {
-                        reading: head_reading,
-                        start: head_start,
-                        len: 1,
-                        candidates: head_cands,
-                    });
-                    out.push(Segment {
-                        reading: tail_reading,
-                        start: head_start + 1,
-                        len: tail_char_len,
-                        candidates: tail_cands,
-                    });
-                    continue;
-                }
-            }
-            if chars.len() != 2 {
-                out.push(seg.clone());
+                out.push(head);
+                out.push(tail);
                 continue;
             }
-            if !matches!(Self::dominant_pos(seg), Some(PartOfSpeech::Suffix)) {
+            if char_len != 2 || !is_suffix_dominant {
                 out.push(seg.clone());
                 continue;
             }
@@ -1181,41 +1158,49 @@ impl Dictionary {
                     PartOfSpeech::Noun | PartOfSpeech::Verb | PartOfSpeech::Adjective
                 ) && e.frequency >= CONTENT_RUNNER_UP_MIN
             });
-            if has_strong_content {
+            if has_strong_content || !Self::right_reading_looks_like_particle_head(seg, self) {
                 out.push(seg.clone());
                 continue;
             }
-            if !Self::right_reading_looks_like_particle_head(seg, self) {
-                out.push(seg.clone());
-                continue;
+            match self.split_off_first_char(seg) {
+                Some((head, tail)) => {
+                    out.push(head);
+                    out.push(tail);
+                }
+                None => out.push(seg.clone()),
             }
-            let head_reading = chars[0].to_string();
-            let tail_reading = chars[1].to_string();
-            let head_cands: Vec<DictionaryEntry> =
-                self.lookup(&head_reading).into_iter().cloned().collect();
-            let tail_cands: Vec<DictionaryEntry> =
-                self.lookup(&tail_reading).into_iter().cloned().collect();
-            if head_cands.is_empty() || tail_cands.is_empty() {
-                out.push(seg.clone());
-                continue;
-            }
-            let head_start = seg.start;
-            let head_seg = Segment {
-                reading: head_reading,
-                start: head_start,
-                len: 1,
-                candidates: head_cands,
-            };
-            let tail_seg = Segment {
-                reading: tail_reading,
-                start: head_start + 1,
-                len: 1,
-                candidates: tail_cands,
-            };
-            out.push(head_seg);
-            out.push(tail_seg);
         }
         out
+    }
+
+    /// Split `seg` into its first kana and the rest, each with its own
+    /// dictionary candidates. `None` when either side has no entry.
+    fn split_off_first_char(&self, seg: &Segment) -> Option<(Segment, Segment)> {
+        let mut chars = seg.reading.chars();
+        let head_reading = chars.next()?.to_string();
+        let tail_reading: String = chars.collect();
+        let head_candidates: Vec<DictionaryEntry> =
+            self.lookup(&head_reading).into_iter().cloned().collect();
+        let tail_candidates: Vec<DictionaryEntry> =
+            self.lookup(&tail_reading).into_iter().cloned().collect();
+        if head_candidates.is_empty() || tail_candidates.is_empty() {
+            return None;
+        }
+        let tail_len = tail_reading.chars().count();
+        Some((
+            Segment {
+                reading: head_reading,
+                start: seg.start,
+                len: 1,
+                candidates: head_candidates,
+            },
+            Segment {
+                reading: tail_reading,
+                start: seg.start + 1,
+                len: tail_len,
+                candidates: tail_candidates,
+            },
+        ))
     }
 
     /// Return the dominant (highest-frequency) PartOfSpeech for a segment, if any.
