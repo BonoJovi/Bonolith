@@ -13,7 +13,7 @@
 
 1. **All code changes on `dev` branch** — merge to `main` for releases only
 2. **Version files**: Update all 6 files simultaneously — `Cargo.toml`, `README.md`, `data/bonolith.xml`, `fcitx5/bonolith-addon.conf`, `fcitx5/CMakeLists.txt`, `CLAUDE.md` (the `**Version**` line above). `cargo build --release` regenerates `Cargo.lock` — commit it too.
-3. **No `unwrap()` in production Rust** — always use `Result<T, E>`. Allowed in `#[cfg(test)]` modules and `tests/`. Poison recovery `.unwrap_or_else(|e| e.into_inner())` on a lock is fine
+3. **No `unwrap()` in production Rust** — always use `Result<T, E>`. Allowed in `#[cfg(test)]` modules and `tests/`. Poison recovery on a lock is fine: use `lock_recover()` / `read_recover()` / `write_recover()` from `src/sync.rs` rather than writing `.unwrap_or_else(|e| e.into_inner())` again
 4. **Commit messages**: English, conventional format `type(scope): description`
 5. **Release**: Use `/release`. **Never merge dev → main directly** — the release ships through a `gh pr create -B main -H dev` PR so CodeRabbit reviews the whole batch before tagging (Devin is not used). While the repo has fewer than 10 stars, auto-review is skipped: comment `@coderabbitai review` on the PR (see `/release` step 4), and don't push to dev while that review is running.
 6. **Generated files**: never edit `src/core/dictionary/builtin_dict.rs` or `src/core/dictionary/connection_cost.rs` by hand. Regenerate them (README "辞書の再生成"). Ranking corrections go in `PRIORITY_OVERRIDES` in `src/core/dictionary/mod.rs`, so they survive regeneration

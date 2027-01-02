@@ -9,6 +9,8 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
+use bonolith::core::chars::{is_kanji, is_katakana};
+
 const IPADIC_DIR: &str = "/usr/share/mecab/dic/ipadic";
 
 /// Output path relative to project root.
@@ -187,7 +189,7 @@ fn parse_line(line: &str, source: &DictSource) -> Option<ParsedEntry> {
 
     // Filter by cost threshold (skip for single-kanji entries to ensure full coverage)
     let is_single_kanji = surface.chars().count() == 1
-        && surface.chars().next().map_or(false, |c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c));
+        && surface.chars().next().map_or(false, is_kanji);
     if !is_single_kanji {
         if let Some(max) = source.max_cost {
             if cost >= max {
@@ -229,7 +231,7 @@ fn parse_line(line: &str, source: &DictSource) -> Option<ParsedEntry> {
     // These are rarely useful in normal Japanese input and pollute candidate lists.
     if reading.chars().count() == 1 && surface.chars().count() == 1 {
         let sc = surface.chars().next().unwrap();
-        if ('\u{30A1}'..='\u{30F6}').contains(&sc) {
+        if is_katakana(sc) {
             return None;
         }
     }
@@ -369,7 +371,7 @@ fn make_compound(base: &Entry, reading_suffix: &str, surface_suffix: &str, freq:
 fn katakana_to_hiragana(s: &str) -> String {
     s.chars()
         .map(|c| {
-            if ('\u{30A1}'..='\u{30F6}').contains(&c) {
+            if is_katakana(c) {
                 // Katakana → Hiragana (offset 0x60)
                 char::from_u32(c as u32 - 0x60).unwrap_or(c)
             } else if c == '\u{30FC}' {
@@ -429,10 +431,7 @@ fn adjust_frequency(frequency: u32, surface: &str, pos_major: &str, pos_sub: &st
         // to single-kanji splits.  Skip kanji-surface adverbs (依然, 全然)
         // which are already high-freq and break segmentation when boosted.
         "副詞" => {
-            let has_kanji = surface.chars().any(|c| {
-                ('\u{4E00}'..='\u{9FFF}').contains(&c)
-                    || ('\u{3400}'..='\u{4DBF}').contains(&c)
-            });
+            let has_kanji = surface.chars().any(is_kanji);
             if has_kanji { freq } else { freq * 1.4 }
         }
         // Verbs: する/し/して etc. have very high IPADIC cost despite being
@@ -461,16 +460,13 @@ fn adjust_frequency(frequency: u32, surface: &str, pos_major: &str, pos_sub: &st
         }
         // Number kanji (二, 三, etc.) — rarely typed as kanji via kana
         "名詞" if pos_sub == "数" => {
-            let is_kanji = surface.chars().all(|c| {
-                ('\u{4E00}'..='\u{9FFF}').contains(&c)
-                    || ('\u{3400}'..='\u{4DBF}').contains(&c)
-            });
-            if is_kanji { freq * 0.5 } else { freq }
+            let all_kanji = surface.chars().all(is_kanji);
+            if all_kanji { freq * 0.5 } else { freq }
         }
         // Katakana-only nouns (テキ, タイ, etc.) — demote
         "名詞" => {
             let all_katakana = !surface.is_empty()
-                && surface.chars().all(|c| ('\u{30A1}'..='\u{30F6}').contains(&c) || c == 'ー');
+                && surface.chars().all(|c| is_katakana(c) || c == 'ー');
             if all_katakana { freq * 0.5 } else { freq }
         }
         _ => freq,

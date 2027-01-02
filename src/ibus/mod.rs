@@ -14,3 +14,9 @@ mod factory;
 pub mod keymap;
 
 pub use factory::start_ibus_service;
+
+/// Turn any error into the D-Bus `org.freedesktop.DBus.Error.Failed` reply
+/// that the IBus methods return.
+fn dbus_failed(e: impl std::fmt::Display) -> zbus::fdo::Error {
+    zbus::fdo::Error::Failed(e.to_string())
+}

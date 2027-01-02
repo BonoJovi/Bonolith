@@ -1,4 +1,5 @@
 pub mod romaji;
+pub mod chars;
 pub mod dictionary;
 pub mod grammar;
 pub mod llm;
