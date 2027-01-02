@@ -32,6 +32,10 @@ public:
 
 private:
     void updateUI();
+    /// Show the composition in the app when it can draw a preedit, and in
+    /// Fcitx5's own panel when it can't (or "show preedit in application"
+    /// is off) — otherwise nothing is visible until the candidate window.
+    void showPreedit(fcitx::InputPanel &panel, const fcitx::Text &preedit);
     /// Arm a self-rescheduling timer that polls for the background LLM rerank
     /// result, applies it, and refreshes the panel — so context reranking
     /// surfaces without the user pressing another key.

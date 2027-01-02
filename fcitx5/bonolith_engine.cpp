@@ -140,7 +140,7 @@ void BonolithState::updateUI() {
             preedit.append(segText, flag);
         }
         preedit.setCursor(full.size());
-        panel.setClientPreedit(preedit);
+        showPreedit(panel, preedit);
 
         // Build candidate list for focused segment
         if (ui.candidate_count > 0) {
@@ -164,11 +164,20 @@ void BonolithState::updateUI() {
         fcitx::Text preedit;
         preedit.append(ui.preedit, fcitx::TextFormatFlag::Underline);
         preedit.setCursor(std::string(ui.preedit).size());
-        panel.setClientPreedit(preedit);
+        showPreedit(panel, preedit);
     }
 
     ic_->updatePreedit();
     ic_->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+}
+
+void BonolithState::showPreedit(fcitx::InputPanel &panel,
+                                const fcitx::Text &preedit) {
+    if (ic_->capabilityFlags().test(fcitx::CapabilityFlag::Preedit)) {
+        panel.setClientPreedit(preedit);
+    } else {
+        panel.setPreedit(preedit);
+    }
 }
 
 void BonolithState::scheduleRerankRefresh() {
