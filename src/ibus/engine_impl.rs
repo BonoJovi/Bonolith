@@ -276,6 +276,96 @@ impl BonolithEngine {
         }
     }
 
+    /// Whether to consume a key release. Consume all key releases whose
+    /// press we consumed: leaking a release for a key whose press we
+    /// consumed (Space, arrows, Enter, F6–F10) lets some XIM/IBus clients
+    /// reconstruct a phantom press+release pair from the orphan release.
+    fn consume_release(&self, keyval: u32) -> bool {
+        // Fold A-Z → a-z on lookup so a Shift+letter binding that
+        // recorded the uppercase keysym on press still matches when
+        // the user releases Shift before the letter (bug [28]).
+        let owed = self
+            .pending_release
+            .lock_recover()
+            .take_release(keyval);
+        if owed {
+            return true;
+        }
+        // No blanket "enabled → eat every release" any more: eating
+        // the release of a press we passed through (Backspace with an
+        // empty preedit, then a letter typed before letting go) makes
+        // Wayland clients auto-repeat the key forever. Every consumed
+        // press is recorded in `pending_release`, so only those
+        // releases are eaten.
+        // Post-disable grace window: any key whose press we consumed
+        // while enabled=true can have its release arrive AFTER a
+        // Muhenkan / toggle-off flipped enabled=false. Consuming it
+        // here prevents XIM clients from synthesising a phantom press
+        // for the still-held key (Fable-5 D-group #13 residue).
+        //
+        // Kept short (80 ms) so a fast typist hitting Muhenkan and
+        // then a letter within the same fingering doesn't have the
+        // fresh letter's release swallowed — 500 ms was wide enough
+        // to eat 2-3 keystrokes at 5 chars/sec, producing phantom
+        // held-key state in XIM/state-tracking clients (games,
+        // browser keyup handlers). Real held-key releases arrive
+        // within one input cycle (< 20 ms), so 80 ms leaves a
+        // comfortable margin on slow systems without exposing the
+        // over-consumption tail (Fable-5 bug_001).
+        const DISABLE_GRACE_MS: u128 = 80;
+        let recently_disabled = self
+            .disabled_at
+            .lock_recover()
+            .map_or(false, |t| t.elapsed().as_millis() < DISABLE_GRACE_MS);
+        recently_disabled
+    }
+
+    /// Cancel any input and switch 日本語 off, opening the post-disable
+    /// release grace window.
+    async fn turn_off(&self, emitter: &SignalEmitter<'_>) {
+        let _ = self.cancel_input(emitter).await;
+        *self.enabled.lock_recover() = false;
+        self.mark_disabled();
+    }
+
+    /// Absolute IME on/off via the Japanese-keyboard 変換 / 無変換 keys.
+    /// Unlike the toggle key, these set a *known* state regardless of the
+    /// current one — handy on a physical JP keyboard. (The word-register
+    /// dialog no longer relies on this; it uses the org.bonolith.Control
+    /// session-bus surface instead.) The caller skips this if the user
+    /// explicitly bound these as toggle keys.
+    async fn set_enabled_by_key(&self, emitter: &SignalEmitter<'_>, keyval: u32) {
+        if keyval == IBUS_KEY_HENKAN_MODE {
+            *self.enabled.lock_recover() = true;
+            info!("Bonolith: Henkan → enabled=true (absolute ON)");
+        } else {
+            self.turn_off(emitter).await;
+            info!("Bonolith: Muhenkan → enabled=false (absolute OFF)");
+        }
+        // Record so the matching release is consumed even though enabled
+        // may just have flipped to false.
+        self.note_press(keyval, true);
+    }
+
+    /// Flip 日本語 on/off for the configured toggle key.
+    async fn toggle_enabled(&self, emitter: &SignalEmitter<'_>, keyval: u32) {
+        let was_enabled = *self.enabled.lock_recover();
+        if was_enabled {
+            self.turn_off(emitter).await;
+        } else {
+            *self.enabled.lock_recover() = true;
+        }
+        let now = *self.enabled.lock_recover();
+        info!("Bonolith: Toggle → enabled={}", now);
+        // The toggle-off press leaves us with enabled=false; without
+        // this the matching release would slip through the release-
+        // consume gate and let XIM clients synthesise a phantom press
+        // for the toggle key (e.g. a raw ` on grave-based bindings).
+        // Unshift-fold so Shift+letter toggles (bug [11]) survive
+        // Shift-first release order — bug [28].
+        self.note_press(keyval, true);
+    }
+
     /// Mark the moment we transitioned to enabled=false so any release
     /// arriving in the next `DISABLE_GRACE_MS` window is consumed even if
     /// its press-side keyval was not pre-registered (Fable-5 D-group #13
@@ -446,46 +536,7 @@ impl BonolithEngine {
         // first: any key whose press we consumed must have its release
         // consumed too, regardless of the current enabled state.
         if is_release(state) {
-            // Fold A-Z → a-z on lookup so a Shift+letter binding that
-            // recorded the uppercase keysym on press still matches when
-            // the user releases Shift before the letter (bug [28]).
-            let owed = self
-                .pending_release
-                .lock_recover()
-                .take_release(keyval);
-            if owed {
-                return Ok(true);
-            }
-            // No blanket "enabled → eat every release" any more: eating
-            // the release of a press we passed through (Backspace with an
-            // empty preedit, then a letter typed before letting go) makes
-            // Wayland clients auto-repeat the key forever. Every consumed
-            // press is recorded in `pending_release`, so only those
-            // releases are eaten.
-            // Post-disable grace window: any key whose press we consumed
-            // while enabled=true can have its release arrive AFTER a
-            // Muhenkan / toggle-off flipped enabled=false. Consuming it
-            // here prevents XIM clients from synthesising a phantom press
-            // for the still-held key (Fable-5 D-group #13 residue).
-            //
-            // Kept short (80 ms) so a fast typist hitting Muhenkan and
-            // then a letter within the same fingering doesn't have the
-            // fresh letter's release swallowed — 500 ms was wide enough
-            // to eat 2-3 keystrokes at 5 chars/sec, producing phantom
-            // held-key state in XIM/state-tracking clients (games,
-            // browser keyup handlers). Real held-key releases arrive
-            // within one input cycle (< 20 ms), so 80 ms leaves a
-            // comfortable margin on slow systems without exposing the
-            // over-consumption tail (Fable-5 bug_001).
-            const DISABLE_GRACE_MS: u128 = 80;
-            let recently_disabled = self
-                .disabled_at
-                .lock_recover()
-                .map_or(false, |t| t.elapsed().as_millis() < DISABLE_GRACE_MS);
-            if recently_disabled {
-                return Ok(true);
-            }
-            return Ok(false);
+            return Ok(self.consume_release(keyval));
         }
 
         // If the word-register dialog opened a force-on window, adopt it now —
@@ -505,48 +556,17 @@ impl BonolithEngine {
         // dialog no longer relies on this; it uses the org.bonolith.Control
         // session-bus surface instead.) Skipped if the user explicitly bound
         // these as toggle keys.
-        if !has_modifier(state) && !self.is_toggle_key(keyval, state) {
-            if keyval == IBUS_KEY_HENKAN_MODE {
-                *self.enabled.lock_recover() = true;
-                info!("Bonolith: Henkan → enabled=true (absolute ON)");
-                self.note_press(keyval, true);
-                return Ok(true);
-            }
-            if keyval == IBUS_KEY_MUHENKAN {
-                let _ = self.cancel_input(&emitter).await;
-                *self.enabled.lock_recover() = false;
-                self.mark_disabled();
-                info!("Bonolith: Muhenkan → enabled=false (absolute OFF)");
-                // Record so the matching release is consumed even though
-                // enabled just flipped to false.
-                self.pending_release
-                    .lock_recover()
-                    .record_press(keyval, true);
-                return Ok(true);
-            }
+        if !has_modifier(state)
+            && !self.is_toggle_key(keyval, state)
+            && matches!(keyval, IBUS_KEY_HENKAN_MODE | IBUS_KEY_MUHENKAN)
+        {
+            self.set_enabled_by_key(&emitter, keyval).await;
+            return Ok(true);
         }
 
         // Toggle key check — must come before modifier pass-through
         if self.is_toggle_key(keyval, state) {
-            let was_enabled = *self.enabled.lock_recover();
-            if was_enabled {
-                let _ = self.cancel_input(&emitter).await;
-                *self.enabled.lock_recover() = false;
-                self.mark_disabled();
-            } else {
-                *self.enabled.lock_recover() = true;
-            }
-            let now = *self.enabled.lock_recover();
-            info!("Bonolith: Toggle → enabled={}", now);
-            // The toggle-off press leaves us with enabled=false; without
-            // this the matching release would slip through the release-
-            // consume gate and let XIM clients synthesise a phantom press
-            // for the toggle key (e.g. a raw ` on grave-based bindings).
-            // Unshift-fold so Shift+letter toggles (bug [11]) survive
-            // Shift-first release order — bug [28].
-            self.pending_release
-                .lock_recover()
-                .record_press(keyval, true);
+            self.toggle_enabled(&emitter, keyval).await;
             return Ok(true);
         }
 
@@ -708,9 +728,7 @@ impl BonolithEngine {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) {
         info!("Bonolith: Disable");
-        let _ = self.cancel_input(&emitter).await;
-        *self.enabled.lock_recover() = false;
-        self.mark_disabled();
+        self.turn_off(&emitter).await;
         // Same rationale as focus_out — a release we're owed may
         // never arrive across a disable, and letting stale entries
         // sit would eat the first matching press after re-enable
