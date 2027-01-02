@@ -387,6 +387,240 @@ pub struct Dictionary {
     sorted: bool,
 }
 
+/// Slots per DP position: one per part of speech.
+const POS_COUNT: usize = PartOfSpeech::COUNT;
+/// Cost of a DP slot that has not been reached.
+const DP_INF: f64 = 1e18;
+
+/// `back[i][pos]` = (start of the segment ending at `i` as `pos`, the POS
+/// slot it continued from).
+type DpBackPointers = Vec<[Option<(usize, usize)>; POS_COUNT]>;
+
+/// Per-prefix data for one DP position (see `Dictionary::dp_prefix_infos`).
+struct DpPrefixInfo {
+    len: usize,
+    best_freq_by_pos: [u32; POS_COUNT],
+    boost: f64,
+    sahen_suru: bool,
+}
+
+/// What the DP knows about the segment before the one being scored.
+struct DpPrevious {
+    /// `None` at the start of the sentence.
+    pos: Option<PartOfSpeech>,
+    /// An Adjective segment ending in く is the 連用形 (鈍く / 細く).
+    is_adj_renyou: bool,
+    /// A Particle segment ending in の is 連体化 の (or ending in it).
+    is_no: bool,
+    /// A Verb segment ending in a う段 kana (base form) or た/だ (past) is in
+    /// 連体形 position and can modify a noun.
+    is_verb_rentai: bool,
+}
+
+impl DpPrevious {
+    fn sentence_start() -> Self {
+        Self { pos: None, is_adj_renyou: false, is_no: false, is_verb_rentai: false }
+    }
+
+    fn new(pos: PartOfSpeech, last_char: char) -> Self {
+        Self {
+            pos: Some(pos),
+            is_adj_renyou: pos == PartOfSpeech::Adjective && last_char == 'く',
+            is_no: pos == PartOfSpeech::Particle && last_char == 'の',
+            is_verb_rentai: pos == PartOfSpeech::Verb
+                && (VERB_BASE_KANA.contains(&last_char) || matches!(last_char, 'た' | 'だ')),
+        }
+    }
+
+    /// Connection cost from this segment to one of `cur_pos`, with the
+    /// grammatical exceptions the bigram table can't express.
+    fn connection_to(&self, cur_pos: PartOfSpeech, sahen_suru: bool) -> f64 {
+        if sahen_suru && cur_pos == PartOfSpeech::Verb && self.pos == Some(PartOfSpeech::Noun) {
+            NOUN_TO_SAHEN_SURU_CONN
+        } else if self.is_adj_renyou && cur_pos == PartOfSpeech::Noun {
+            ADJ_RENYOU_TO_NOUN_CONN
+        } else if self.is_no && cur_pos == PartOfSpeech::Noun {
+            NO_TO_NOUN_CONN
+        } else if self.is_verb_rentai && cur_pos == PartOfSpeech::Noun {
+            VERB_RENTAI_TO_NOUN_CONN
+        } else if self.pos == Some(PartOfSpeech::Prefix)
+            && !matches!(
+                cur_pos,
+                PartOfSpeech::Noun | PartOfSpeech::Suffix | PartOfSpeech::Prefix
+            )
+        {
+            PREFIX_TO_NON_NOUN_CONN
+        } else {
+            connection_cost(self.pos, cur_pos)
+        }
+    }
+}
+
+/// Walk the DP back-pointers from the cheapest final slot and return the
+/// segments as (start, end, POS the DP chose) in input order. A position
+/// with no back-pointer becomes a 1-char segment with no POS.
+fn dp_backtrack(
+    best_cost: &[[f64; POS_COUNT]],
+    back: &DpBackPointers,
+) -> Vec<(usize, usize, Option<PartOfSpeech>)> {
+    let n = best_cost.len() - 1;
+    // Pick the min-cost terminal slot at position n
+    let mut final_p = 0;
+    let mut final_cost = DP_INF;
+    for p in 0..POS_COUNT {
+        if best_cost[n][p] < final_cost {
+            final_cost = best_cost[n][p];
+            final_p = p;
+        }
+    }
+
+    let mut boundaries = Vec::new();
+    let mut cur_idx = n;
+    let mut cur_p = final_p;
+    while cur_idx > 0 {
+        if let Some((start, prev_p)) = back[cur_idx][cur_p] {
+            boundaries.push((start, cur_idx, Some(POS_BY_IDX[cur_p])));
+            cur_idx = start;
+            cur_p = prev_p;
+        } else {
+            boundaries.push((cur_idx - 1, cur_idx, None));
+            cur_idx -= 1;
+        }
+    }
+    boundaries.reverse();
+    boundaries
+}
+
+/// Whether the next two segments read as a locative particle (に / で)
+/// followed by an existential verb (いる / ある in any conjugation), i.e. the
+/// tail of an "X is at Y" location sentence.
+fn followed_by_existential_bunsetsu(next: Option<&Segment>, after_next: Option<&Segment>) -> bool {
+    let (Some(next), Some(after_next)) = (next, after_next) else {
+        return false;
+    };
+    let next_is_locative_particle = next.candidates.first().is_some_and(|e| {
+        e.pos == PartOfSpeech::Particle && matches!(e.surface.as_str(), "に" | "で")
+    });
+    // Match on the segment's READING (kana) rather than
+    // top surface: IPADIC lists each conjugation as a
+    // distinct entry, and past/negative/polite forms
+    // (居た, いない, いました, あった, ありません…) often
+    // lose the top slot to a homophone (いない → 以内
+    // Noun 7631, いた → 板 Noun, etc.). Fable-5 bug_004:
+    // the original surface-whitelist only caught
+    // present-tense forms, so こどもがまえにいた still
+    // fused into 子供構えにいた. The reading string is
+    // stable across all IPADIC conjugations.
+    next_is_locative_particle && is_existential_reading(&after_next.reading)
+}
+
+/// How two adjacent segments merge in `merge_affix_compounds`, decided by
+/// their (effective) parts of speech.
+struct AffixMerge {
+    /// POS of the merged segment.
+    merged_pos: PartOfSpeech,
+    /// Which side plays which role in the synthetic surface? For affix
+    /// compounds we want to filter candidates to their role (Prefix / Noun /
+    /// Suffix) so the Cartesian product doesn't pull in the same homograph
+    /// that dominant_pos already side-stepped (せいじ+か's か Particle at 7424).
+    left_role: Option<PartOfSpeech>,
+    right_role: Option<PartOfSpeech>,
+    is_noun_particle: bool,
+    is_verb_aux: bool,
+}
+
+impl AffixMerge {
+    /// The merge rule for (left, right), or `None` when the pair stays apart.
+    fn for_pair(left: Option<PartOfSpeech>, right: Option<PartOfSpeech>) -> Option<Self> {
+        use PartOfSpeech::*;
+        let (merged_pos, left_role, right_role) = match (left?, right?) {
+            // Noun+Particle: use Particle so the result doesn't re-trigger N+P.
+            // Filter the right side to Particle POS only. Without this,
+            // take_top's top-5 pulls in the homograph Noun candidates for
+            // common trailing particles (は→刃/歯/覇/葉, の→之/野/盧) and the
+            // Cartesian product ships nonsense compounds like 後刃 / 私之 /
+            // 跡刃 as visible candidates. Left stays unfiltered so the
+            // dictionary's kana entry for the stem (わたし, あと …) keeps
+            // surfacing alongside the kanji form. Verb+Aux and Noun+Conj get
+            // the same treatment for the same reason (auxiliary / conjunction
+            // homographs would otherwise leak through).
+            (Noun, Particle) => (Particle, None, Some(Particle)),
+            // Verb+Aux: verbal complex (食べ+たい, 見た+かった)
+            (Verb, Auxiliary) => (Auxiliary, None, Some(Auxiliary)),
+            // Noun+Conj: clause head (天気+だから, 学生+だが)
+            (Noun, Conjunction) => (Conjunction, None, Some(Conjunction)),
+            // Affix compounds: always produce Noun
+            (Noun, Suffix) => (Noun, Some(Noun), Some(Suffix)),
+            (Prefix, Noun) => (Noun, Some(Prefix), Some(Noun)),
+            (Prefix, Suffix) => (Noun, Some(Prefix), Some(Suffix)),
+            _ => return None,
+        };
+        Some(Self {
+            merged_pos,
+            left_role,
+            right_role,
+            is_noun_particle: (left, right) == (Some(Noun), Some(Particle)),
+            is_verb_aux: (left, right) == (Some(Verb), Some(Auxiliary)),
+        })
+    }
+}
+
+/// Noun+Particle / Verb+Aux: the left side's role is fixed by the merge
+/// rule, so drop homographs of the opposite class before the Cartesian
+/// product. Otherwise これ's imperative Verbs (凝れ / 梱れ) ship 凝れに for
+/// これに, and して's Noun 仕手 ships 仕手ください for してください. Empty for
+/// other merges (the caller then uses every left candidate).
+fn left_candidates_for_role(candidates: &[DictionaryEntry], rule: &AffixMerge) -> Vec<DictionaryEntry> {
+    let is_predicate = |e: &&DictionaryEntry| {
+        matches!(
+            e.pos,
+            PartOfSpeech::Verb | PartOfSpeech::Adjective | PartOfSpeech::Auxiliary
+        )
+    };
+    if rule.is_noun_particle {
+        candidates.iter().filter(|e| !is_predicate(e)).cloned().collect()
+    } else if rule.is_verb_aux {
+        candidates.iter().filter(is_predicate).cloned().collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Top candidates of one side for the compound Cartesian product.
+///
+/// Widened to 5 (was 3) so common Suffix homograph groups still surface their
+/// long-tail members: for か, top-5 Suffix reaches 家 (rank 5), keeping 政治家
+/// / 芸術家 / 研究家 discoverable next to the 化 leader from a single reading.
+fn top_candidates_for_role(
+    candidates: &[DictionaryEntry],
+    role: Option<PartOfSpeech>,
+) -> Vec<&DictionaryEntry> {
+    const OPEN_CLASS_TOP: usize = 5;
+    const CLOSED_CLASS_TOP: usize = 1;
+    if let Some(p) = role {
+        // Functional POS are near-closed classes where the top-frequency
+        // entry is the modern-Japanese default and the long tail is
+        // archaic/rare (の's Particle homograph 之, は's Particle homograph 巴,
+        // だ's Auxiliary homograph 抱 …). Enumerating those on the Cartesian
+        // product produces "後之" / "私之" style nonsense candidates. Cap to
+        // top-1 for Particle / Auxiliary / Conjunction; the open-class Suffix
+        // / Noun / Prefix roles still enumerate the top-5 so long-tail
+        // homographs (家 for か) stay reachable.
+        let cap = match p {
+            PartOfSpeech::Particle | PartOfSpeech::Auxiliary | PartOfSpeech::Conjunction => {
+                CLOSED_CLASS_TOP
+            }
+            _ => OPEN_CLASS_TOP,
+        };
+        let filtered: Vec<&DictionaryEntry> =
+            candidates.iter().filter(|e| e.pos == p).take(cap).collect();
+        if !filtered.is_empty() {
+            return filtered;
+        }
+    }
+    candidates.iter().take(OPEN_CLASS_TOP).collect()
+}
+
 impl Dictionary {
     /// Create a new dictionary pre-loaded with the built-in word set.
     pub fn new() -> Self {
@@ -695,114 +929,35 @@ impl Dictionary {
         // with the last consumed segment having POS = pos_idx. This lets the
         // optimal path depend on (prev_pos, cur_pos) bigram transitions via
         // CONNECTION_COST.  back[i][pos_idx] = (start, prev_pos_idx at start).
-        const INF: f64 = 1e18;
-        const PC: usize = PartOfSpeech::COUNT;
-        let mut best_cost = vec![[INF; PC]; n + 1];
-        let mut back: Vec<[Option<(usize, usize)>; PC]> = vec![[None; PC]; n + 1];
+        let mut best_cost = vec![[DP_INF; POS_COUNT]; n + 1];
+        let mut back: DpBackPointers = vec![[None; POS_COUNT]; n + 1];
 
         // BOS sentinel: seed position 0 in the Other slot; the i==0 check
         // below skips connection_cost lookup so the slot identity doesn't matter.
         let bos_slot = PartOfSpeech::Other.idx();
         best_cost[0][bos_slot] = 0.0;
 
-        // Per-prefix data that depends on (i, len) only — hoisted out of
-        // the prev_p loop so boost_fn and the accompanying allocations
-        // run once per prefix instead of PC times.
-        struct PrefixInfo {
-            len: usize,
-            best_freq_by_pos: [u32; PC],
-            boost: f64,
-            sahen_suru: bool,
-        }
-
         for i in 0..n {
-            let is_bos = i == 0;
-            let remaining = &input[byte_offsets[i]..];
-            let prefixes = self.trie.common_prefix_search(remaining);
-            // Longest dictionary word starting here. A learning boost on a
-            // segment shorter than this would let a frequently-typed short word
-            // (e.g. けん→件) fragment a longer compound it is a prefix of
-            // (けんさく→検索 becoming 件＋柵). Suppress the boost in that case so
-            // user learning can reorder candidates but never break a longer
-            // dictionary word apart.
-            let max_prefix_len = prefixes.iter().map(|(l, _)| *l).max().unwrap_or(0);
+            let prefix_infos = self.dp_prefix_infos(input, &byte_offsets, i, &boost_fn);
 
-            let prefix_infos: Vec<PrefixInfo> = prefixes
-                .iter()
-                .map(|&(len, indices)| {
-                    // Group candidates by POS; take the max-frequency entry per POS
-                    // so each POS transition is scored on its strongest candidate.
-                    let mut best_freq_by_pos = [0u32; PC];
-                    for &idx in indices {
-                        let e = &self.entries[idx];
-                        let p = e.pos.idx();
-                        if e.frequency > best_freq_by_pos[p] {
-                            best_freq_by_pos[p] = e.frequency;
-                        }
-                    }
-
-                    let reading = &input[byte_offsets[i]..byte_offsets[i + len]];
-                    let boost = if len < max_prefix_len {
-                        0.0
-                    } else {
-                        let entries: Vec<&DictionaryEntry> = indices
-                            .iter()
-                            .map(|&idx| &self.entries[idx])
-                            .collect();
-                        boost_fn(reading, &entries)
-                    };
-                    let sahen_suru = is_sahen_suru_reading(reading);
-
-                    PrefixInfo { len, best_freq_by_pos, boost, sahen_suru }
-                })
-                .collect();
-
-            for prev_p in 0..PC {
+            for prev_p in 0..POS_COUNT {
                 let prev_cost = best_cost[i][prev_p];
-                if prev_cost >= INF {
+                if prev_cost >= DP_INF {
                     continue;
                 }
-                let prev_pos = if is_bos { None } else { Some(POS_BY_IDX[prev_p]) };
-                // An Adjective segment ending in く is the 連用形 (鈍く / 細く).
-                let prev_is_adj_renyou =
-                    prev_pos == Some(PartOfSpeech::Adjective) && chars[i - 1] == 'く';
-                // A Particle segment ending in の is 連体化 の (or ending in it).
-                let prev_is_no =
-                    prev_pos == Some(PartOfSpeech::Particle) && chars[i - 1] == 'の';
-                // A Verb segment ending in a う段 kana (base form) or た/だ
-                // (past) is in 連体形 position and can modify a noun.
-                let prev_is_verb_rentai = prev_pos == Some(PartOfSpeech::Verb)
-                    && (VERB_BASE_KANA.contains(&chars[i - 1])
-                        || matches!(chars[i - 1], 'た' | 'だ'));
+                let prev = if i == 0 {
+                    DpPrevious::sentence_start()
+                } else {
+                    DpPrevious::new(POS_BY_IDX[prev_p], chars[i - 1])
+                };
 
                 for info in &prefix_infos {
-                    for cur_p in 0..PC {
+                    for cur_p in 0..POS_COUNT {
                         let best_freq = info.best_freq_by_pos[cur_p];
                         if best_freq == 0 {
                             continue;
                         }
-                        let cur_pos = POS_BY_IDX[cur_p];
-                        let conn = if info.sahen_suru
-                            && cur_pos == PartOfSpeech::Verb
-                            && prev_pos == Some(PartOfSpeech::Noun)
-                        {
-                            NOUN_TO_SAHEN_SURU_CONN
-                        } else if prev_is_adj_renyou && cur_pos == PartOfSpeech::Noun {
-                            ADJ_RENYOU_TO_NOUN_CONN
-                        } else if prev_is_no && cur_pos == PartOfSpeech::Noun {
-                            NO_TO_NOUN_CONN
-                        } else if prev_is_verb_rentai && cur_pos == PartOfSpeech::Noun {
-                            VERB_RENTAI_TO_NOUN_CONN
-                        } else if prev_pos == Some(PartOfSpeech::Prefix)
-                            && !matches!(
-                                cur_pos,
-                                PartOfSpeech::Noun | PartOfSpeech::Suffix | PartOfSpeech::Prefix
-                            )
-                        {
-                            PREFIX_TO_NON_NOUN_CONN
-                        } else {
-                            connection_cost(prev_pos, cur_pos)
-                        };
+                        let conn = prev.connection_to(POS_BY_IDX[cur_p], info.sahen_suru);
                         let cost = segment_cost(info.len, best_freq) + conn - info.boost;
                         let total = prev_cost + cost;
                         if total < best_cost[i + info.len][cur_p] {
@@ -813,8 +968,11 @@ impl Dictionary {
                 }
 
                 // Fallback: single unknown character → land in the Other slot.
-                let unknown_conn = connection_cost(prev_pos, PartOfSpeech::Other);
-                let unknown_cost = prev_cost + 20.0 + unknown_conn;
+                // Costs more than any dictionary segment, so it is used only
+                // where nothing in the dictionary covers the character.
+                const UNKNOWN_CHAR_COST: f64 = 20.0;
+                let unknown_conn = connection_cost(prev.pos, PartOfSpeech::Other);
+                let unknown_cost = prev_cost + UNKNOWN_CHAR_COST + unknown_conn;
                 let other_idx = PartOfSpeech::Other.idx();
                 if unknown_cost < best_cost[i + 1][other_idx] {
                     best_cost[i + 1][other_idx] = unknown_cost;
@@ -823,67 +981,98 @@ impl Dictionary {
             }
         }
 
-        // Pick the min-cost terminal slot at position n
-        let mut final_p = 0;
-        let mut final_cost = INF;
-        for p in 0..PC {
-            if best_cost[n][p] < final_cost {
-                final_cost = best_cost[n][p];
-                final_p = p;
-            }
-        }
-
-        // Reconstruct boundary list by walking back-pointers
-        let mut boundaries = Vec::new();
-        let mut cur_idx = n;
-        let mut cur_p = final_p;
-        while cur_idx > 0 {
-            if let Some((start, prev_p)) = back[cur_idx][cur_p] {
-                boundaries.push((start, cur_idx, Some(POS_BY_IDX[cur_p])));
-                cur_idx = start;
-                cur_p = prev_p;
-            } else {
-                boundaries.push((cur_idx - 1, cur_idx, None));
-                cur_idx -= 1;
-            }
-        }
-        boundaries.reverse();
-
-        // Build segments
-        let segments: Vec<Segment> = boundaries
+        let segments: Vec<Segment> = dp_backtrack(&best_cost, &back)
             .into_iter()
-            .map(|(start, end, dp_pos)| {
-                let reading: String = chars[start..end].iter().collect();
-                let mut candidates: Vec<DictionaryEntry> = self
-                    .lookup(&reading)
-                    .into_iter()
-                    .cloned()
-                    .collect();
-                // The DP chose this span *as* a specific POS (its connection
-                // costs decided it); surface that POS's best candidate first
-                // instead of the reading's raw-frequency leader. E.g.
-                // ほそく+せつめい is won by the Noun slot (補足) because 細く
-                // (連用形) cannot modify a noun, but 細く has the higher
-                // frequency and would otherwise still display on top.
-                if let Some(pos) = dp_pos {
-                    if let Some(k) = candidates.iter().position(|c| c.pos == pos) {
-                        if k > 0 {
-                            let top = candidates.remove(k);
-                            candidates.insert(0, top);
-                        }
-                    }
-                }
-                Segment {
-                    reading,
-                    start,
-                    len: end - start,
-                    candidates,
-                }
-            })
+            .map(|(start, end, dp_pos)| self.dp_segment(&chars, start, end, dp_pos))
             .collect();
 
         let segments = self.split_particle_head_segments(segments);
         self.merge_affix_compounds(segments)
+    }
+
+    /// Per-prefix data for the DP at char position `i` that depends on
+    /// (i, len) only — computed once per prefix instead of once per previous
+    /// POS, so `boost_fn` and its allocations run once.
+    fn dp_prefix_infos<F>(
+        &self,
+        input: &str,
+        byte_offsets: &[usize],
+        i: usize,
+        boost_fn: &F,
+    ) -> Vec<DpPrefixInfo>
+    where
+        F: Fn(&str, &[&DictionaryEntry]) -> f64,
+    {
+        let remaining = &input[byte_offsets[i]..];
+        let prefixes = self.trie.common_prefix_search(remaining);
+        // Longest dictionary word starting here. A learning boost on a
+        // segment shorter than this would let a frequently-typed short word
+        // (e.g. けん→件) fragment a longer compound it is a prefix of
+        // (けんさく→検索 becoming 件＋柵). Suppress the boost in that case so
+        // user learning can reorder candidates but never break a longer
+        // dictionary word apart.
+        let max_prefix_len = prefixes.iter().map(|(l, _)| *l).max().unwrap_or(0);
+
+        prefixes
+            .iter()
+            .map(|&(len, indices)| {
+                // Group candidates by POS; take the max-frequency entry per POS
+                // so each POS transition is scored on its strongest candidate.
+                let mut best_freq_by_pos = [0u32; POS_COUNT];
+                for &idx in indices {
+                    let e = &self.entries[idx];
+                    let p = e.pos.idx();
+                    if e.frequency > best_freq_by_pos[p] {
+                        best_freq_by_pos[p] = e.frequency;
+                    }
+                }
+
+                let reading = &input[byte_offsets[i]..byte_offsets[i + len]];
+                let boost = if len < max_prefix_len {
+                    0.0
+                } else {
+                    let entries: Vec<&DictionaryEntry> =
+                        indices.iter().map(|&idx| &self.entries[idx]).collect();
+                    boost_fn(reading, &entries)
+                };
+                let sahen_suru = is_sahen_suru_reading(reading);
+
+                DpPrefixInfo { len, best_freq_by_pos, boost, sahen_suru }
+            })
+            .collect()
+    }
+
+    /// Build the segment for the DP span `start..end`, chosen as `dp_pos`.
+    fn dp_segment(
+        &self,
+        chars: &[char],
+        start: usize,
+        end: usize,
+        dp_pos: Option<PartOfSpeech>,
+    ) -> Segment {
+        let reading: String = chars[start..end].iter().collect();
+        let mut candidates: Vec<DictionaryEntry> =
+            self.lookup(&reading).into_iter().cloned().collect();
+        // The DP chose this span *as* a specific POS (its connection
+        // costs decided it); surface that POS's best candidate first
+        // instead of the reading's raw-frequency leader. E.g.
+        // ほそく+せつめい is won by the Noun slot (補足) because 細く
+        // (連用形) cannot modify a noun, but 細く has the higher
+        // frequency and would otherwise still display on top.
+        if let Some(pos) = dp_pos {
+            if let Some(k) = candidates.iter().position(|c| c.pos == pos) {
+                if k > 0 {
+                    let top = candidates.remove(k);
+                    candidates.insert(0, top);
+                }
+            }
+        }
+        Segment {
+            reading,
+            start,
+            len: end - start,
+            candidates,
+        }
     }
 
     /// Break up 2-char segments whose reading decomposes as (strong Particle
@@ -919,9 +1108,10 @@ impl Dictionary {
         // the がき→物書き Noun+Suffix rebuild firing.
         const CONTENT_RUNNER_UP_MIN: u32 = 4500;
         let mut out: Vec<Segment> = Vec::with_capacity(segs.len());
-        for i in 0..segs.len() {
-            let seg = &segs[i];
-            let chars: Vec<char> = seg.reading.chars().collect();
+        for (i, seg) in segs.iter().enumerate() {
+            let char_len = seg.reading.chars().count();
+            let is_suffix_dominant =
+                matches!(Self::dominant_pos(seg), Some(PartOfSpeech::Suffix));
             // 3+ char particle+predicate case: がよい (Suffix 通い 2769)
             // whose head が is a strong Particle and whose tail よい is
             // dominantly a predicate (良い Adjective 9158). A learning
@@ -943,64 +1133,17 @@ impl Dictionary {
             // compound. Action-verb tails (…+に+する, …+を+とる) keep
             // the compound intact so 基本構えにする / 防御構えをとる
             // still fuse.
-            let followed_by_existential_bunsetsu = segs
-                .get(i + 1)
-                .zip(segs.get(i + 2))
-                .map_or(false, |(nx, nx2)| {
-                    let nx_top = nx.candidates.first();
-                    let nx_is_locative_particle = nx_top
-                        .map_or(false, |e| {
-                            e.pos == PartOfSpeech::Particle
-                                && matches!(e.surface.as_str(), "に" | "で")
-                        });
-                    // Match on the segment's READING (kana) rather than
-                    // top surface: IPADIC lists each conjugation as a
-                    // distinct entry, and past/negative/polite forms
-                    // (居た, いない, いました, あった, ありません…) often
-                    // lose the top slot to a homophone (いない → 以内
-                    // Noun 7631, いた → 板 Noun, etc.). Fable-5 bug_004:
-                    // the original surface-whitelist only caught
-                    // present-tense forms, so こどもがまえにいた still
-                    // fused into 子供構えにいた. The reading string is
-                    // stable across all IPADIC conjugations.
-                    let nx2_is_existence_verb =
-                        is_existential_reading(&nx2.reading);
-                    nx_is_locative_particle && nx2_is_existence_verb
-                });
-            if chars.len() >= 3
-                && matches!(Self::dominant_pos(seg), Some(PartOfSpeech::Suffix))
+            if char_len >= 3
+                && is_suffix_dominant
                 && (Self::tail_dominant_is_predicate(seg, self)
-                    || followed_by_existential_bunsetsu)
+                    || followed_by_existential_bunsetsu(segs.get(i + 1), segs.get(i + 2)))
+                && let Some((head, tail)) = self.split_off_first_char(seg)
             {
-                let head_r = chars[0].to_string();
-                let tail_r: String = chars[1..].iter().collect();
-                let head_cands: Vec<DictionaryEntry> =
-                    self.lookup(&head_r).into_iter().cloned().collect();
-                let tail_cands: Vec<DictionaryEntry> =
-                    self.lookup(&tail_r).into_iter().cloned().collect();
-                if !head_cands.is_empty() && !tail_cands.is_empty() {
-                    let head_start = seg.start;
-                    let tail_char_len = chars.len() - 1;
-                    out.push(Segment {
-                        reading: head_r,
-                        start: head_start,
-                        len: 1,
-                        candidates: head_cands,
-                    });
-                    out.push(Segment {
-                        reading: tail_r,
-                        start: head_start + 1,
-                        len: tail_char_len,
-                        candidates: tail_cands,
-                    });
-                    continue;
-                }
-            }
-            if chars.len() != 2 {
-                out.push(seg.clone());
+                out.push(head);
+                out.push(tail);
                 continue;
             }
-            if !matches!(Self::dominant_pos(seg), Some(PartOfSpeech::Suffix)) {
+            if char_len != 2 || !is_suffix_dominant {
                 out.push(seg.clone());
                 continue;
             }
@@ -1015,41 +1158,49 @@ impl Dictionary {
                     PartOfSpeech::Noun | PartOfSpeech::Verb | PartOfSpeech::Adjective
                 ) && e.frequency >= CONTENT_RUNNER_UP_MIN
             });
-            if has_strong_content {
+            if has_strong_content || !Self::right_reading_looks_like_particle_head(seg, self) {
                 out.push(seg.clone());
                 continue;
             }
-            if !Self::right_reading_looks_like_particle_head(seg, self) {
-                out.push(seg.clone());
-                continue;
+            match self.split_off_first_char(seg) {
+                Some((head, tail)) => {
+                    out.push(head);
+                    out.push(tail);
+                }
+                None => out.push(seg.clone()),
             }
-            let head_r = chars[0].to_string();
-            let tail_r = chars[1].to_string();
-            let head_cands: Vec<DictionaryEntry> =
-                self.lookup(&head_r).into_iter().cloned().collect();
-            let tail_cands: Vec<DictionaryEntry> =
-                self.lookup(&tail_r).into_iter().cloned().collect();
-            if head_cands.is_empty() || tail_cands.is_empty() {
-                out.push(seg.clone());
-                continue;
-            }
-            let head_start = seg.start;
-            let head_seg = Segment {
-                reading: head_r,
-                start: head_start,
-                len: 1,
-                candidates: head_cands,
-            };
-            let tail_seg = Segment {
-                reading: tail_r,
-                start: head_start + 1,
-                len: 1,
-                candidates: tail_cands,
-            };
-            out.push(head_seg);
-            out.push(tail_seg);
         }
         out
+    }
+
+    /// Split `seg` into its first kana and the rest, each with its own
+    /// dictionary candidates. `None` when either side has no entry.
+    fn split_off_first_char(&self, seg: &Segment) -> Option<(Segment, Segment)> {
+        let mut chars = seg.reading.chars();
+        let head_reading = chars.next()?.to_string();
+        let tail_reading: String = chars.collect();
+        let head_candidates: Vec<DictionaryEntry> =
+            self.lookup(&head_reading).into_iter().cloned().collect();
+        let tail_candidates: Vec<DictionaryEntry> =
+            self.lookup(&tail_reading).into_iter().cloned().collect();
+        if head_candidates.is_empty() || tail_candidates.is_empty() {
+            return None;
+        }
+        let tail_len = tail_reading.chars().count();
+        Some((
+            Segment {
+                reading: head_reading,
+                start: seg.start,
+                len: 1,
+                candidates: head_candidates,
+            },
+            Segment {
+                reading: tail_reading,
+                start: seg.start + 1,
+                len: tail_len,
+                candidates: tail_candidates,
+            },
+        ))
     }
 
     /// Return the dominant (highest-frequency) PartOfSpeech for a segment, if any.
@@ -1257,9 +1408,13 @@ impl Dictionary {
     /// ×3.77) while leaving か (7424 vs 5054, ×1.47) and かい (4582 vs 3704,
     /// ×1.24) firing as before.
     fn particle_dominates_suffix(seg: &Segment) -> bool {
+        const PARTICLE_MIN: u32 = 6000;
+        const PARTICLE_OVER_SUFFIX_RATIO: u32 = 3;
         let top_particle = Self::top_frequency_of(seg, PartOfSpeech::Particle);
         let top_suffix = Self::top_frequency_of(seg, PartOfSpeech::Suffix);
-        top_particle >= 6000 && top_suffix > 0 && top_particle >= top_suffix * 3
+        top_particle >= PARTICLE_MIN
+            && top_suffix > 0
+            && top_particle >= top_suffix * PARTICLE_OVER_SUFFIX_RATIO
     }
 
     /// True when the segment's reading decomposes cleanly as
@@ -1282,16 +1437,16 @@ impl Dictionary {
         if tail.is_empty() {
             return false;
         }
-        let head_r = first.to_string();
-        let head_ents = dict.lookup(&head_r);
-        let head_strong = head_ents.iter().any(|e| {
+        let head_reading = first.to_string();
+        let head_entries = dict.lookup(&head_reading);
+        let head_strong = head_entries.iter().any(|e| {
             e.pos == PartOfSpeech::Particle && e.frequency >= HEAD_PARTICLE_MIN
         });
         if !head_strong {
             return false;
         }
-        let tail_ents = dict.lookup(&tail);
-        tail_ents.iter().any(|e| {
+        let tail_entries = dict.lookup(&tail);
+        tail_entries.iter().any(|e| {
             matches!(
                 e.pos,
                 PartOfSpeech::Noun | PartOfSpeech::Verb | PartOfSpeech::Adjective
@@ -1325,16 +1480,16 @@ impl Dictionary {
         if tail.chars().count() < 2 {
             return false;
         }
-        let head_r = first.to_string();
-        let head_ents = dict.lookup(&head_r);
-        let head_strong = head_ents.iter().any(|e| {
+        let head_reading = first.to_string();
+        let head_entries = dict.lookup(&head_reading);
+        let head_strong = head_entries.iter().any(|e| {
             e.pos == PartOfSpeech::Particle && e.frequency >= HEAD_PARTICLE_MIN
         });
         if !head_strong {
             return false;
         }
-        let tail_ents = dict.lookup(&tail);
-        tail_ents.first().map_or(false, |top| {
+        let tail_entries = dict.lookup(&tail);
+        tail_entries.first().map_or(false, |top| {
             matches!(top.pos, PartOfSpeech::Adjective | PartOfSpeech::Verb)
         })
     }
@@ -1422,12 +1577,13 @@ impl Dictionary {
                 }
                 // Strictly decreasing synthetic freq preserves the
                 // interleaved order through the engine's score sort.
+                const RANK_FREQUENCY_STEP: u32 = 10;
                 let rank = candidates.len() as u32;
                 candidates.push(DictionaryEntry {
                     reading: reading.clone(),
                     surface,
                     pos: PartOfSpeech::Verb,
-                    frequency: base.saturating_sub(rank * 10).max(1),
+                    frequency: base.saturating_sub(rank * RANK_FREQUENCY_STEP).max(1),
                 });
             }
         }
@@ -1442,8 +1598,8 @@ impl Dictionary {
     fn merge_affix_compounds(&self, mut segs: Vec<Segment>) -> Vec<Segment> {
         let mut i = 0;
         while i + 1 < segs.len() {
-            let raw_cur = Self::dominant_pos(&segs[i]);
-            let raw_nxt = Self::dominant_pos(&segs[i + 1]);
+            let raw_left_pos = Self::dominant_pos(&segs[i]);
+            let raw_right_pos = Self::dominant_pos(&segs[i + 1]);
             // First pass: refine the right POS given the raw left POS. Then
             // refine the left POS given the refined right POS. Two passes let
             // Noun+Noun cases where BOTH sides need reclassification (さい+
@@ -1457,256 +1613,127 @@ impl Dictionary {
             let next_after_right_dominant = segs
                 .get(i + 2)
                 .and_then(|s| Self::dominant_pos(s));
-            let nxt = Self::effective_right_merge_pos(
+            let right_pos = Self::effective_right_merge_pos(
                 &segs[i + 1],
-                raw_nxt,
-                raw_cur,
+                raw_right_pos,
+                raw_left_pos,
                 &segs[i].reading,
                 next_after_right_dominant,
                 self,
             );
-            let cur = Self::effective_left_merge_pos(&segs[i], raw_cur, nxt);
-            if let Some(merged) = Self::merge_noun_shi(&segs[i], &segs[i + 1], cur, nxt) {
+            let left_pos = Self::effective_left_merge_pos(&segs[i], raw_left_pos, right_pos);
+            if let Some(merged) =
+                Self::merge_noun_shi(&segs[i], &segs[i + 1], left_pos, right_pos)
+            {
                 segs.remove(i + 1);
                 segs[i] = merged;
                 i += 1;
                 continue;
             }
-            let is_noun_particle = matches!(
-                (cur, nxt),
-                (Some(PartOfSpeech::Noun), Some(PartOfSpeech::Particle))
-            );
-            let merge_right_pos = match (cur, nxt) {
-                // Noun+Particle: use Particle so the result doesn't re-trigger N+P
-                (Some(PartOfSpeech::Noun), Some(PartOfSpeech::Particle)) => {
-                    Some(PartOfSpeech::Particle)
-                }
-                // Verb+Aux: verbal complex (食べ+たい, 見た+かった)
-                (Some(PartOfSpeech::Verb), Some(PartOfSpeech::Auxiliary)) => {
-                    Some(PartOfSpeech::Auxiliary)
-                }
-                // Noun+Conj: clause head (天気+だから, 学生+だが)
-                (Some(PartOfSpeech::Noun), Some(PartOfSpeech::Conjunction)) => {
-                    Some(PartOfSpeech::Conjunction)
-                }
-                // Affix compounds: always produce Noun
-                (Some(PartOfSpeech::Noun), Some(PartOfSpeech::Suffix))
-                | (Some(PartOfSpeech::Prefix), Some(PartOfSpeech::Noun))
-                | (Some(PartOfSpeech::Prefix), Some(PartOfSpeech::Suffix)) => {
-                    Some(PartOfSpeech::Noun)
-                }
-                _ => None,
-            };
-            let Some(synthetic_pos) = merge_right_pos else {
+            let Some(rule) = AffixMerge::for_pair(left_pos, right_pos) else {
                 i += 1;
                 continue;
             };
-            {
-                let right = segs.remove(i + 1);
-                let left = &mut segs[i];
-                let merged_reading = format!("{}{}", left.reading, right.reading);
-                // Which side plays which role in the synthetic surface? For
-                // affix compounds we want to filter candidates to their role
-                // (Prefix / Noun / Suffix) so the Cartesian product doesn't
-                // pull in the same homograph that dominant_pos already
-                // side-stepped (せいじ+か's か Particle at 7424).
-                let (l_role, r_role) = match (cur, nxt) {
-                    (Some(PartOfSpeech::Noun), Some(PartOfSpeech::Suffix)) => {
-                        (Some(PartOfSpeech::Noun), Some(PartOfSpeech::Suffix))
-                    }
-                    (Some(PartOfSpeech::Prefix), Some(PartOfSpeech::Noun)) => {
-                        (Some(PartOfSpeech::Prefix), Some(PartOfSpeech::Noun))
-                    }
-                    (Some(PartOfSpeech::Prefix), Some(PartOfSpeech::Suffix)) => {
-                        (Some(PartOfSpeech::Prefix), Some(PartOfSpeech::Suffix))
-                    }
-                    // Noun+Particle: filter the right side to Particle POS
-                    // only. Without this, take_top's top-5 pulls in the
-                    // homograph Noun candidates for common trailing
-                    // particles (は→刃/歯/覇/葉, の→之/野/盧) and the
-                    // Cartesian product ships nonsense compounds like
-                    // 後刃 / 私之 / 跡刃 as visible candidates. Left stays
-                    // unfiltered so the dictionary's kana entry for the
-                    // stem (わたし, あと …) keeps surfacing alongside the
-                    // kanji form. Verb+Aux and Noun+Conj get the same
-                    // treatment for the same reason (auxiliary / conjunction
-                    // homographs would otherwise leak through).
-                    (Some(PartOfSpeech::Noun), Some(PartOfSpeech::Particle)) => {
-                        (None, Some(PartOfSpeech::Particle))
-                    }
-                    (Some(PartOfSpeech::Verb), Some(PartOfSpeech::Auxiliary)) => {
-                        (None, Some(PartOfSpeech::Auxiliary))
-                    }
-                    (Some(PartOfSpeech::Noun), Some(PartOfSpeech::Conjunction)) => {
-                        (None, Some(PartOfSpeech::Conjunction))
-                    }
-                    _ => (None, None),
-                };
-                let merged_candidates = {
-                    // For Noun+Particle, always use Cartesian product: the DP
-                    // already chose N+P over any homophone dict entry (e.g.
-                    // きょうは→教派), so preserving that intent is correct.
-                    let skip_dict = is_noun_particle;
-                    let from_dict: Vec<DictionaryEntry> = if skip_dict {
-                        vec![]
-                    } else {
-                        self.lookup(&merged_reading).into_iter().cloned().collect()
-                    };
-                    if !from_dict.is_empty() {
-                        from_dict
-                    } else {
-                        // Synthetic: Cartesian product of top-5 candidates
-                        // from each side, filtered by role when this is an
-                        // affix compound. Filtering falls back to the raw
-                        // top-5 if the role-filtered list is empty (defensive
-                        // — shouldn't happen once effective_right_merge_pos
-                        // fires, but keeps the merge productive either way).
-                        //
-                        // Additionally probe alternative 2-piece splits of
-                        // the merged reading: when the DP picked さいかく+
-                        // にん (才覚 4426 + 人 Suffix 1859) the primary
-                        // cartesian top is 才覚人 at 1859, but the same
-                        // reading also decomposes as さい+かくにん (再/際
-                        // + 確認). Merging those alternatives into the
-                        // candidate list keeps 再確認 / 何時間 reachable
-                        // instead of disappearing under a suboptimal DP
-                        // choice.
-                        // Widened to 5 (was 3) so common Suffix homograph
-                        // groups still surface their long-tail members: for
-                        // か, top-5 Suffix reaches 家 (rank 5), keeping
-                        // 政治家 / 芸術家 / 研究家 discoverable next to the
-                        // 化 leader from a single reading.
-                        fn take_top<'a>(
-                            cands: &'a [DictionaryEntry],
-                            role: Option<PartOfSpeech>,
-                        ) -> Vec<&'a DictionaryEntry> {
-                            if let Some(p) = role {
-                                // Functional POS are near-closed classes
-                                // where the top-frequency entry is the
-                                // modern-Japanese default and the long
-                                // tail is archaic/rare (の's Particle
-                                // homograph 之, は's Particle homograph
-                                // 巴, だ's Auxiliary homograph 抱 …).
-                                // Enumerating those on the Cartesian
-                                // product produces "後之" / "私之" style
-                                // nonsense candidates. Cap to top-1 for
-                                // Particle / Auxiliary / Conjunction; the
-                                // open-class Suffix / Noun / Prefix roles
-                                // still enumerate the top-5 so long-tail
-                                // homographs (家 for か) stay reachable.
-                                let cap = match p {
-                                    PartOfSpeech::Particle
-                                    | PartOfSpeech::Auxiliary
-                                    | PartOfSpeech::Conjunction => 1,
-                                    _ => 5,
-                                };
-                                let filtered: Vec<&DictionaryEntry> = cands
-                                    .iter()
-                                    .filter(|e| e.pos == p)
-                                    .take(cap)
-                                    .collect();
-                                if !filtered.is_empty() {
-                                    return filtered;
-                                }
-                            }
-                            cands.iter().take(5).collect()
-                        }
-                        // Noun+Particle / Verb+Aux: the left side's role is
-                        // fixed by the merge rule, so drop homographs of the
-                        // opposite class before the Cartesian product.
-                        // Otherwise これ's imperative Verbs (凝れ / 梱れ) ship
-                        // 凝れに for これに, and して's Noun 仕手 ships
-                        // 仕手ください for してください.
-                        let is_verb_aux = matches!(
-                            (cur, nxt),
-                            (Some(PartOfSpeech::Verb), Some(PartOfSpeech::Auxiliary))
-                        );
-                        let left_filtered: Vec<DictionaryEntry> = if is_noun_particle {
-                            left.candidates
-                                .iter()
-                                .filter(|e| {
-                                    !matches!(
-                                        e.pos,
-                                        PartOfSpeech::Verb
-                                            | PartOfSpeech::Adjective
-                                            | PartOfSpeech::Auxiliary
-                                    )
-                                })
-                                .cloned()
-                                .collect()
-                        } else if is_verb_aux {
-                            left.candidates
-                                .iter()
-                                .filter(|e| {
-                                    matches!(
-                                        e.pos,
-                                        PartOfSpeech::Verb
-                                            | PartOfSpeech::Adjective
-                                            | PartOfSpeech::Auxiliary
-                                    )
-                                })
-                                .cloned()
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
-                        let left_pool: &[DictionaryEntry] = if left_filtered.is_empty() {
-                            &left.candidates
-                        } else {
-                            &left_filtered
-                        };
-                        let l_tops = take_top(left_pool, l_role);
-                        let r_tops = take_top(&right.candidates, r_role);
-                        let mr = merged_reading.clone();
-                        let mut cands: Vec<DictionaryEntry> = l_tops
-                            .iter()
-                            .flat_map(|l| {
-                                let mr = mr.clone();
-                                r_tops.iter().map(move |r| DictionaryEntry {
-                                    reading: mr.clone(),
-                                    surface: format!("{}{}", l.surface, r.surface),
-                                    pos: synthetic_pos,
-                                    frequency: l.frequency.min(r.frequency),
-                                })
-                            })
-                            .collect();
-                        // The 2-piece probe recovers Noun+Suffix / Prefix+Noun
-                        // compounds. For a Noun+Particle merge its Noun+Noun
-                        // alternatives swallow the particle into a bare
-                        // compound — はなし+が → 花+滋賀 (5581) outranked
-                        // 話が — which can't head a particle-terminated
-                        // bunsetsu, so skip it there.
-                        if !is_noun_particle {
-                            cands.extend(
-                                self.probe_2piece_alternatives(&merged_reading, r_role),
-                            );
-                        }
-                        // Sort highest-freq first, then drop duplicate
-                        // surfaces globally (not just adjacent — same-surface
-                        // entries land far apart when many surfaces share the
-                        // same freq band and would slip past dedup_by).
-                        cands.sort_by(|a, b| b.frequency.cmp(&a.frequency));
-                        let mut seen: std::collections::HashSet<String> =
-                            std::collections::HashSet::new();
-                        cands.retain(|e| seen.insert(e.surface.clone()));
-                        // 30 keeps the long-tail Suffix homograph reachable
-                        // (for せいじか, top-5 Suffix × top-5 left Noun fills
-                        // 25 slots at freq bands 5054/3255/2784/2682/2598 —
-                        // 家 sits in the last band).
-                        cands.truncate(30);
-                        cands
-                    }
-                };
-                *left = Segment {
-                    reading: merged_reading,
-                    start: left.start,
-                    len: left.len + right.len,
-                    candidates: merged_candidates,
-                };
-                // Don't advance i — the new merged segment may itself be mergeable.
-            }
+            let right = segs.remove(i + 1);
+            let left = &mut segs[i];
+            let merged_reading = format!("{}{}", left.reading, right.reading);
+            let candidates = self.merged_candidates(left, &right, &merged_reading, &rule);
+            *left = Segment {
+                reading: merged_reading,
+                start: left.start,
+                len: left.len + right.len,
+                candidates,
+            };
+            // Don't advance i — the new merged segment may itself be mergeable.
         }
         segs
+    }
+
+    /// Candidates for the merge of `left` + `right`: the dictionary's own
+    /// entries for the merged reading when it has any (never for
+    /// Noun+Particle), otherwise synthesized compounds.
+    fn merged_candidates(
+        &self,
+        left: &Segment,
+        right: &Segment,
+        merged_reading: &str,
+        rule: &AffixMerge,
+    ) -> Vec<DictionaryEntry> {
+        // For Noun+Particle, always use Cartesian product: the DP
+        // already chose N+P over any homophone dict entry (e.g.
+        // きょうは→教派), so preserving that intent is correct.
+        let from_dict: Vec<DictionaryEntry> = if rule.is_noun_particle {
+            vec![]
+        } else {
+            self.lookup(merged_reading).into_iter().cloned().collect()
+        };
+        if !from_dict.is_empty() {
+            return from_dict;
+        }
+        self.synthesize_compounds(left, right, merged_reading, rule)
+    }
+
+    /// Synthetic candidates: Cartesian product of top-5 candidates from each
+    /// side, filtered by role when this is an affix compound. Filtering falls
+    /// back to the raw top-5 if the role-filtered list is empty (defensive —
+    /// shouldn't happen once effective_right_merge_pos fires, but keeps the
+    /// merge productive either way).
+    ///
+    /// Additionally probe alternative 2-piece splits of the merged reading:
+    /// when the DP picked さいかく+にん (才覚 4426 + 人 Suffix 1859) the primary
+    /// cartesian top is 才覚人 at 1859, but the same reading also decomposes as
+    /// さい+かくにん (再/際 + 確認). Merging those alternatives into the
+    /// candidate list keeps 再確認 / 何時間 reachable instead of disappearing
+    /// under a suboptimal DP choice.
+    fn synthesize_compounds(
+        &self,
+        left: &Segment,
+        right: &Segment,
+        merged_reading: &str,
+        rule: &AffixMerge,
+    ) -> Vec<DictionaryEntry> {
+        let left_filtered = left_candidates_for_role(&left.candidates, rule);
+        let left_pool: &[DictionaryEntry] = if left_filtered.is_empty() {
+            &left.candidates
+        } else {
+            &left_filtered
+        };
+        let left_tops = top_candidates_for_role(left_pool, rule.left_role);
+        let right_tops = top_candidates_for_role(&right.candidates, rule.right_role);
+        let mut compounds: Vec<DictionaryEntry> = left_tops
+            .iter()
+            .flat_map(|l| {
+                right_tops.iter().map(move |r| DictionaryEntry {
+                    reading: merged_reading.to_string(),
+                    surface: format!("{}{}", l.surface, r.surface),
+                    pos: rule.merged_pos,
+                    frequency: l.frequency.min(r.frequency),
+                })
+            })
+            .collect();
+        // The 2-piece probe recovers Noun+Suffix / Prefix+Noun
+        // compounds. For a Noun+Particle merge its Noun+Noun
+        // alternatives swallow the particle into a bare
+        // compound — はなし+が → 花+滋賀 (5581) outranked
+        // 話が — which can't head a particle-terminated
+        // bunsetsu, so skip it there.
+        if !rule.is_noun_particle {
+            compounds.extend(self.probe_2piece_alternatives(merged_reading, rule.right_role));
+        }
+        // Sort highest-freq first, then drop duplicate
+        // surfaces globally (not just adjacent — same-surface
+        // entries land far apart when many surfaces share the
+        // same freq band and would slip past dedup_by).
+        compounds.sort_by(|a, b| b.frequency.cmp(&a.frequency));
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        compounds.retain(|e| seen.insert(e.surface.clone()));
+        // 30 keeps the long-tail Suffix homograph reachable
+        // (for せいじか, top-5 Suffix × top-5 left Noun fills
+        // 25 slots at freq bands 5054/3255/2784/2682/2598 —
+        // 家 sits in the last band).
+        const MAX_COMPOUND_CANDIDATES: usize = 30;
+        compounds.truncate(MAX_COMPOUND_CANDIDATES);
+        compounds
     }
 
     /// Enumerate 2-piece decompositions of a merged reading whose left half
@@ -1724,6 +1751,12 @@ impl Dictionary {
         reading: &str,
         intent_right_role: Option<PartOfSpeech>,
     ) -> Vec<DictionaryEntry> {
+        // Entries tried on each side of a split.
+        const PIECE_TOP: usize = 4;
+        // Right Noun frequency that counts as a real compound-forming word,
+        // and Prefix frequency below which a 1-char Prefix is a weak homograph.
+        const STRONG_RIGHT_NOUN_MIN: u32 = 5000;
+        const STRONG_PREFIX_MIN: u32 = 3000;
         let chars: Vec<char> = reading.chars().collect();
         if chars.len() < 3 {
             // 2-char readings can only split as 1+1; the merge already
@@ -1737,22 +1770,22 @@ impl Dictionary {
         }
         let mut out: Vec<DictionaryEntry> = Vec::new();
         for split in 1..chars.len() {
-            let (lb, rb) = (byte_offsets[split], byte_offsets[chars.len()]);
-            let left_r = &reading[..lb];
-            let right_r = &reading[lb..rb];
+            let (split_byte, end_byte) = (byte_offsets[split], byte_offsets[chars.len()]);
+            let left_reading = &reading[..split_byte];
+            let right_reading = &reading[split_byte..end_byte];
             let left_char_count = split;
             let right_char_count = chars.len() - split;
-            let l_ents = self.lookup(left_r);
-            let r_ents = self.lookup(right_r);
-            if l_ents.is_empty() || r_ents.is_empty() {
+            let left_entries = self.lookup(left_reading);
+            let right_entries = self.lookup(right_reading);
+            if left_entries.is_empty() || right_entries.is_empty() {
                 continue;
             }
-            for l in l_ents.iter().take(4) {
-                if !matches!(l.pos, PartOfSpeech::Noun | PartOfSpeech::Prefix) {
+            for left_entry in left_entries.iter().take(PIECE_TOP) {
+                if !matches!(left_entry.pos, PartOfSpeech::Noun | PartOfSpeech::Prefix) {
                     continue;
                 }
-                for r in r_ents.iter().take(4) {
-                    if !matches!(r.pos, PartOfSpeech::Noun | PartOfSpeech::Suffix) {
+                for right_entry in right_entries.iter().take(PIECE_TOP) {
+                    if !matches!(right_entry.pos, PartOfSpeech::Noun | PartOfSpeech::Suffix) {
                         continue;
                     }
                     // Noun+Noun alternatives are only trustworthy when the
@@ -1764,9 +1797,9 @@ impl Dictionary {
                     // homographs degenerate into nonsense compounds like
                     // お願い+市 or 何+忍 that would sort above the
                     // legitimate Noun+Suffix product on raw freq alone.
-                    if l.pos == PartOfSpeech::Noun
-                        && r.pos == PartOfSpeech::Noun
-                        && (right_char_count < 2 || r.frequency < 5000)
+                    if left_entry.pos == PartOfSpeech::Noun
+                        && right_entry.pos == PartOfSpeech::Noun
+                        && (right_char_count < 2 || right_entry.frequency < STRONG_RIGHT_NOUN_MIN)
                     {
                         continue;
                     }
@@ -1787,29 +1820,29 @@ impl Dictionary {
                     //     still passes.
                     // Non-Suffix intents keep the full alternatives.
                     if matches!(intent_right_role, Some(PartOfSpeech::Suffix))
-                        && r.pos != PartOfSpeech::Suffix
+                        && right_entry.pos != PartOfSpeech::Suffix
                     {
-                        let right_dominant_is_noun = r_ents
+                        let right_dominant_is_noun = right_entries
                             .first()
                             .map_or(false, |top| top.pos == PartOfSpeech::Noun);
-                        if !right_dominant_is_noun || r.frequency < 5000 {
+                        if !right_dominant_is_noun || right_entry.frequency < STRONG_RIGHT_NOUN_MIN {
                             continue;
                         }
                     }
                     // Guard against 1-char Prefix+Noun where the "Prefix"
                     // is a weak homograph — same reasoning as the Noun+Noun
                     // rule above.
-                    if l.pos == PartOfSpeech::Prefix
+                    if left_entry.pos == PartOfSpeech::Prefix
                         && left_char_count < 2
-                        && l.frequency < 3000
+                        && left_entry.frequency < STRONG_PREFIX_MIN
                     {
                         continue;
                     }
                     out.push(DictionaryEntry {
                         reading: reading.to_string(),
-                        surface: format!("{}{}", l.surface, r.surface),
+                        surface: format!("{}{}", left_entry.surface, right_entry.surface),
                         pos: PartOfSpeech::Noun,
-                        frequency: l.frequency.min(r.frequency),
+                        frequency: left_entry.frequency.min(right_entry.frequency),
                     });
                 }
             }
@@ -2065,7 +2098,12 @@ impl Dictionary {
             ) && is_kata_dominant(surface)
             {
                 if let Some(&kanji_top) = max_kanji_freq.get(&(reading, pos)) {
-                    let cap = kanji_top.saturating_sub(200).max(500);
+                    // Stay this far below the kanji form, but never under the floor.
+                    const KATA_BELOW_KANJI_MARGIN: u32 = 200;
+                    const KATA_CAP_FLOOR: u32 = 500;
+                    let cap = kanji_top
+                        .saturating_sub(KATA_BELOW_KANJI_MARGIN)
+                        .max(KATA_CAP_FLOOR);
                     if frequency > cap {
                         frequency = cap;
                     }
@@ -2223,6 +2261,8 @@ impl Dictionary {
     fn load_emoji_entries(&mut self) {
         const EMOJI_TSV: &str = include_str!("../../../data/emoji.tsv");
         const EMOJI_BASE_FREQ: u32 = 500;
+        // Each later emoji for the same reading ranks this much lower.
+        const EMOJI_RANK_STEP: u32 = 10;
 
         for line in EMOJI_TSV.lines() {
             let line = line.trim();
@@ -2237,7 +2277,7 @@ impl Dictionary {
                     reading: reading.to_string(),
                     surface: emoji.to_string(),
                     pos: PartOfSpeech::Other,
-                    frequency: EMOJI_BASE_FREQ.saturating_sub(i as u32 * 10),
+                    frequency: EMOJI_BASE_FREQ.saturating_sub(i as u32 * EMOJI_RANK_STEP),
                 });
             }
         }
@@ -4304,12 +4344,12 @@ mod tests {
     #[test]
     fn tokoro_defaults_to_tokoro_place() {
         let dict = Dictionary::new();
-        let cands = &dict.segment("ところ")[0].candidates;
+        let compounds = &dict.segment("ところ")[0].candidates;
         assert_eq!(
-            cands.first().map(|e| e.surface.as_str()),
+            compounds.first().map(|e| e.surface.as_str()),
             Some("所"),
             "got {:?}",
-            cands.iter().map(|e| e.surface.as_str()).take(3).collect::<Vec<_>>(),
+            compounds.iter().map(|e| e.surface.as_str()).take(3).collect::<Vec<_>>(),
         );
     }
 

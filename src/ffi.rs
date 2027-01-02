@@ -409,106 +409,114 @@ pub unsafe extern "C" fn bonolith_get_ui_state(ctx: *mut BonolithContext, out: *
 
         // 2) Conversion state
         out.converting = ctx.converting;
-
+        clear_conversion_fields(out);
         if ctx.converting {
-            if let Some(state) = ctx.engine.conversion_state() {
-                let composed = state.composed_text();
-                let ranges = state.segment_char_ranges();
-                let (visible_ranges, clamped_focus) =
-                    compress_segments_for_display(&ranges, state.focus);
-                let seg_count = visible_ranges.len();
-
-                out.segment_count = seg_count as i32;
-                out.focus_index = clamped_focus as i32;
-
-                for (i, (start, end)) in visible_ranges.iter().enumerate() {
-                    out.segments[i] = BonolithSegmentInfo {
-                        start_chars: *start as i32,
-                        char_len: (end - start) as i32,
-                    };
-                }
-
-                // Candidates for focused segment — always the real
-                // focus, even when the rendered focus_index above was
-                // clamped for display: candidate cycling / commit
-                // operates on the true segment index. Defensive
-                // `.get` guards against a stale focus that outran
-                // resize (Devin PR #3 #7); an out-of-bounds panic
-                // here would be caught by ffi_boundary but degrade
-                // to an empty candidate window anyway.
-                let Some(seg) = state.segments.get(state.focus) else {
-                    out.candidate_count = 0;
-                    out.selected_index = 0;
-                    out.preedit = cache_cstr(&mut ctx.cache_composed, composed);
-                    out.has_preedit = true;
-                    return;
-                };
-                let total = seg.candidates.len();
-                let cand_count = total.min(MAX_CANDIDATES);
-                out.candidate_count = cand_count as i32;
-                // Sliding window into a homophone segment with > MAX_CANDIDATES
-                // (Fable-5 D-group #20 residue). When the real selection
-                // outruns the visible slot count, shift the window so the
-                // selected candidate stays visible — otherwise Fcitx5 shows
-                // stale candidates 0-63 while preedit / commit use the
-                // out-of-view selected entry, and cycling past #63 leaves
-                // the cursor pinned at the last slot regardless of the true
-                // index.
-                //
-                // Window strategy: keep the selected candidate at the LAST
-                // visible slot when scrolling forward past MAX_CANDIDATES.
-                // For selected in [0, MAX_CANDIDATES) the window starts at
-                // 0 (unchanged). Backward cycling below the window start
-                // shifts the window back symmetrically.
-                let window_start = if cand_count == 0 {
-                    0
-                } else if seg.selected < cand_count {
-                    0
-                } else {
-                    (seg.selected + 1).saturating_sub(cand_count)
-                };
-                let window_end = (window_start + cand_count).min(total);
-                out.selected_index = if cand_count == 0 {
-                    0
-                } else {
-                    (seg.selected.saturating_sub(window_start)).min(cand_count - 1) as i32
-                };
-
-                ctx.cache_candidates.clear();
-                for j in window_start..window_end {
-                    ctx.cache_candidates.push(
-                        CString::new(seg.candidates[j].as_str()).unwrap_or_default()
-                    );
-                }
-                for (j, cs) in ctx.cache_candidates.iter().enumerate() {
-                    out.candidates[j] = cs.as_ptr();
-                }
-
-                out.preedit = cache_cstr(&mut ctx.cache_composed, composed);
-                out.has_preedit = true;
-            } else {
-                out.preedit = ptr::null();
-                out.has_preedit = false;
-                out.segment_count = 0;
-                out.focus_index = 0;
-                out.candidate_count = 0;
-                out.selected_index = 0;
-            }
+            fill_conversion_state(ctx, out);
         } else {
-            out.segment_count = 0;
-            out.focus_index = 0;
-            out.candidate_count = 0;
-            out.selected_index = 0;
-
             let preedit = ctx.engine.preedit();
             out.has_preedit = !preedit.is_empty();
             if out.has_preedit {
                 out.preedit = cache_cstr(&mut ctx.cache_preedit, preedit);
-            } else {
-                out.preedit = ptr::null();
             }
         }
     })
+}
+
+/// Reset the preedit, segment and candidate counters of `out` to "nothing
+/// to show"; the fill functions then set what applies.
+fn clear_conversion_fields(out: &mut BonolithUiState) {
+    out.preedit = ptr::null();
+    out.has_preedit = false;
+    out.segment_count = 0;
+    out.focus_index = 0;
+    out.candidate_count = 0;
+    out.selected_index = 0;
+}
+
+/// Fill `out` with the active conversion: composed preedit, visible
+/// segments and the focused segment's candidate window.
+fn fill_conversion_state(ctx: &mut BonolithContext, out: &mut BonolithUiState) {
+    let Some(state) = ctx.engine.conversion_state() else {
+        return;
+    };
+    let composed = state.composed_text();
+    let ranges = state.segment_char_ranges();
+    let (visible_ranges, clamped_focus) = compress_segments_for_display(&ranges, state.focus);
+    out.segment_count = visible_ranges.len() as i32;
+    out.focus_index = clamped_focus as i32;
+    for (i, (start, end)) in visible_ranges.iter().enumerate() {
+        out.segments[i] = BonolithSegmentInfo {
+            start_chars: *start as i32,
+            char_len: (end - start) as i32,
+        };
+    }
+    out.preedit = cache_cstr(&mut ctx.cache_composed, composed);
+    out.has_preedit = true;
+
+    // Candidates for focused segment — always the real focus, even when
+    // the rendered focus_index above was clamped for display: candidate
+    // cycling / commit operates on the true segment index. Defensive `.get`
+    // guards against a stale focus that outran resize (Devin PR #3 #7); an
+    // out-of-bounds panic here would be caught by ffi_boundary but degrade
+    // to an empty candidate window anyway.
+    let Some(seg) = state.segments.get(state.focus) else {
+        return;
+    };
+    let window = CandidateWindow::around(seg.selected, seg.candidates.len());
+    out.candidate_count = window.visible as i32;
+    out.selected_index = window.selected_index as i32;
+    ctx.cache_candidates.clear();
+    for candidate in &seg.candidates[window.start..window.end] {
+        ctx.cache_candidates
+            .push(CString::new(candidate.as_str()).unwrap_or_default());
+    }
+    for (j, cs) in ctx.cache_candidates.iter().enumerate() {
+        out.candidates[j] = cs.as_ptr();
+    }
+}
+
+/// The slice of a segment's candidates shown in the Fcitx5 window, at most
+/// `MAX_CANDIDATES` long.
+///
+/// Sliding window into a homophone segment with > MAX_CANDIDATES (Fable-5
+/// D-group #20 residue). When the real selection outruns the visible slot
+/// count, shift the window so the selected candidate stays visible —
+/// otherwise Fcitx5 shows stale candidates 0-63 while preedit / commit use
+/// the out-of-view selected entry, and cycling past #63 leaves the cursor
+/// pinned at the last slot regardless of the true index.
+///
+/// Window strategy: keep the selected candidate at the LAST visible slot
+/// when scrolling forward past MAX_CANDIDATES. For selected in
+/// [0, MAX_CANDIDATES) the window starts at 0 (unchanged). Backward cycling
+/// below the window start shifts the window back symmetrically.
+#[derive(Debug, PartialEq, Eq)]
+struct CandidateWindow {
+    start: usize,
+    end: usize,
+    /// Slots the window occupies: `min(total, MAX_CANDIDATES)`.
+    visible: usize,
+    /// The selection's index inside the window.
+    selected_index: usize,
+}
+
+impl CandidateWindow {
+    fn around(selected: usize, total: usize) -> Self {
+        let visible = total.min(MAX_CANDIDATES);
+        if visible == 0 {
+            return Self { start: 0, end: 0, visible: 0, selected_index: 0 };
+        }
+        let start = if selected < visible {
+            0
+        } else {
+            (selected + 1).saturating_sub(visible)
+        };
+        Self {
+            start,
+            end: (start + visible).min(total),
+            visible,
+            selected_index: selected.saturating_sub(start).min(visible - 1),
+        }
+    }
 }
 
 // ── Dictionary operations (global, not per-context) ─────────────────────────
@@ -791,6 +799,18 @@ fn compress_segments_for_display(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_window_keeps_the_selection_visible() {
+        let window = |selected, total| CandidateWindow::around(selected, total);
+        assert_eq!(window(0, 0), CandidateWindow { start: 0, end: 0, visible: 0, selected_index: 0 });
+        assert_eq!(window(3, 10), CandidateWindow { start: 0, end: 10, visible: 10, selected_index: 3 });
+        let total = MAX_CANDIDATES + 10;
+        let past_end = window(MAX_CANDIDATES + 2, total);
+        assert_eq!(past_end.start, 3);
+        assert_eq!(past_end.end, MAX_CANDIDATES + 3);
+        assert_eq!(past_end.selected_index, MAX_CANDIDATES - 1);
+    }
 
     /// Regression: Backspace pressed with an empty preedit (passed
     /// through to the app), a letter typed before Backspace is let go,

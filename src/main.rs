@@ -4,7 +4,7 @@ use log::{info, warn};
 
 use bonolith::core::dictionary::Dictionary;
 use std::future::poll_fn;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 fn init_logging() {
@@ -136,94 +136,17 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
 
     match args.get(1).map(|s| s.as_str()) {
-        Some("export") => {
-            let path = match args.get(2) {
-                Some(p) => PathBuf::from(p),
-                None => {
-                    eprintln!("Error: export requires a file path");
-                    eprintln!("Usage: bonolith export <file>");
-                    std::process::exit(1);
-                }
-            };
-            let (dict, loaded) = match Dictionary::with_default_store() {
-                Ok(d) => {
-                    let n = d.user_entries().len();
-                    (d, n)
-                }
-                Err(e) => {
-                    eprintln!(
-                        "Warning: could not open user dictionary store; \
-                         exporting builtin entries only.\n  {}",
-                        e
-                    );
-                    (Dictionary::new(), 0)
-                }
-            };
-            match dict.export(&path) {
-                Ok(()) => {
-                    println!(
-                        "Exported dictionary to {} (builtin + {} user entries)",
-                        path.display(),
-                        loaded
-                    );
-                }
-                Err(e) => {
-                    eprintln!("Error: failed to export dictionary: {}", e);
-                    std::process::exit(1);
-                }
-            }
-        }
-        Some("import") => {
-            let path = match args.get(2) {
-                Some(p) => PathBuf::from(p),
-                None => {
-                    eprintln!("Error: import requires a file path");
-                    eprintln!("Usage: bonolith import <file>");
-                    std::process::exit(1);
-                }
-            };
-            let mut dict = match Dictionary::with_default_store() {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!(
-                        "Error: could not open user dictionary store.\n  {}\n\
-                         Cannot import without a working store.",
-                        e
-                    );
-                    std::process::exit(1);
-                }
-            };
-            // Per-entry upsert (Devin PR #4 review #1) — the prior
-            // `dict.import + sync_user_entries_to_store` combo would
-            // overwrite rows the running IBus/Fcitx5 daemon had added
-            // since this CLI process started. `import_and_persist`
-            // routes each new row through the row-level upsert path.
-            match dict.import_and_persist(&path) {
-                Ok(added) => {
-                    println!(
-                        "Imported {} new entries from {}",
-                        added,
-                        path.display()
-                    );
-                }
-                Err(e) => {
-                    eprintln!("Error: failed to import dictionary: {}", e);
-                    std::process::exit(1);
-                }
-            }
-        }
-        Some("llm") => {
-            match args.get(2).map(|s| s.as_str()) {
-                Some("on") => llm_on(),
-                Some("off") => llm_off(),
-                Some("status") | None => llm_status(),
-                Some(other) => {
-                    eprintln!("Error: unknown llm subcommand '{}'", other);
-                    eprintln!("Usage: bonolith llm <on|off|status>");
-                    std::process::exit(1);
-                }
-            }
-        }
+        Some("export") => export_dictionary(&required_path_arg(&args, "export")),
+        Some("import") => import_dictionary(&required_path_arg(&args, "import")),
+        Some("llm") => match args.get(2).map(|s| s.as_str()) {
+            Some("on") => llm_on(),
+            Some("off") => llm_off(),
+            Some("status") | None => llm_status(),
+            Some(other) => exit_with_error(&[
+                &format!("Error: unknown llm subcommand '{}'", other),
+                "Usage: bonolith llm <on|off|status>",
+            ]),
+        },
         Some("help") | Some("--help") | Some("-h") => {
             print_usage();
         }
@@ -232,60 +155,135 @@ async fn main() {
             print_usage();
             std::process::exit(1);
         }
-        None => {
-            info!("Bonolith - Japanese AI-powered Input Method");
-            info!("Starting Bonolith engine...");
+        None => run_engine().await,
+    }
+}
 
-            // Warm the shared core (343k-entry trie + LLM health probe) up
-            // front so the first CreateEngine from ibus-daemon doesn't have
-            // to wait for it. Registering with the daemon and *then* doing
-            // a multi-hundred-ms sync init made the first focus_in on some
-            // apps drop keystrokes into the raw channel while the engine
-            // object was still constructing.
-            tokio::task::spawn_blocking(|| {
-                let _ = bonolith::engine::SharedCore::global();
-            })
-            .await
-            .ok();
+/// Print `lines` to stderr and exit with status 1.
+fn exit_with_error(lines: &[&str]) -> ! {
+    for line in lines {
+        eprintln!("{line}");
+    }
+    std::process::exit(1);
+}
 
-            match ibus::start_ibus_service().await {
-                Ok((connection, _control)) => {
-                    info!("Bonolith: IBus service started successfully");
-                    // `_control` (session-bus org.bonolith.Control) is held for the
-                    // loop's lifetime so its bus name stays claimed.
-                    //
-                    // Drain a MessageStream to detect ibus-daemon going away.
-                    // The previous `loop { monitor_activity().await }` never
-                    // returned even when the daemon died, so the process
-                    // stayed alive as a zombie holding org.bonolith.Control —
-                    // any subsequent install (pkill + `ibus-daemon -drx`)
-                    // could not reclaim the name and the word-register
-                    // force-enable path went silently dead. MessageStream is
-                    // a broadcast subscription, so this doesn't steal
-                    // messages from the ObjectServer dispatch.
-                    use zbus::export::futures_core::Stream;
-                    let mut stream = zbus::MessageStream::from(connection.clone());
-                    loop {
-                        match poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await {
-                            Some(Ok(_)) => continue,
-                            Some(Err(e)) => {
-                                warn!("Bonolith: IBus message stream error: {}", e);
-                                break;
-                            }
-                            None => {
-                                info!("Bonolith: IBus connection closed");
-                                break;
-                            }
-                        }
+/// The file path argument of `bonolith <command> <file>`; exits with usage
+/// when it is missing.
+fn required_path_arg(args: &[String], command: &str) -> PathBuf {
+    match args.get(2) {
+        Some(p) => PathBuf::from(p),
+        None => exit_with_error(&[
+            &format!("Error: {command} requires a file path"),
+            &format!("Usage: bonolith {command} <file>"),
+        ]),
+    }
+}
+
+/// `bonolith export <file>`: builtin entries plus the user dictionary, or
+/// builtin only when the store can't be opened.
+fn export_dictionary(path: &Path) {
+    let (dict, loaded) = match Dictionary::with_default_store() {
+        Ok(dict) => {
+            let count = dict.user_entries().len();
+            (dict, count)
+        }
+        Err(e) => {
+            eprintln!(
+                "Warning: could not open user dictionary store; \
+                 exporting builtin entries only.\n  {}",
+                e
+            );
+            (Dictionary::new(), 0)
+        }
+    };
+    match dict.export(path) {
+        Ok(()) => {
+            println!(
+                "Exported dictionary to {} (builtin + {} user entries)",
+                path.display(),
+                loaded
+            );
+        }
+        Err(e) => exit_with_error(&[&format!("Error: failed to export dictionary: {}", e)]),
+    }
+}
+
+/// `bonolith import <file>`.
+fn import_dictionary(path: &Path) {
+    let mut dict = match Dictionary::with_default_store() {
+        Ok(d) => d,
+        Err(e) => exit_with_error(&[&format!(
+            "Error: could not open user dictionary store.\n  {}\n\
+             Cannot import without a working store.",
+            e
+        )]),
+    };
+    // Per-entry upsert (Devin PR #4 review #1) — the prior
+    // `dict.import + sync_user_entries_to_store` combo would
+    // overwrite rows the running IBus/Fcitx5 daemon had added
+    // since this CLI process started. `import_and_persist`
+    // routes each new row through the row-level upsert path.
+    match dict.import_and_persist(path) {
+        Ok(added) => {
+            println!("Imported {} new entries from {}", added, path.display());
+        }
+        Err(e) => exit_with_error(&[&format!("Error: failed to import dictionary: {}", e)]),
+    }
+}
+
+/// No arguments: run as the IBus engine until ibus-daemon goes away.
+async fn run_engine() {
+    info!("Bonolith - Japanese AI-powered Input Method");
+    info!("Starting Bonolith engine...");
+
+    // Warm the shared core (343k-entry trie + LLM health probe) up
+    // front so the first CreateEngine from ibus-daemon doesn't have
+    // to wait for it. Registering with the daemon and *then* doing
+    // a multi-hundred-ms sync init made the first focus_in on some
+    // apps drop keystrokes into the raw channel while the engine
+    // object was still constructing.
+    tokio::task::spawn_blocking(|| {
+        let _ = bonolith::engine::SharedCore::global();
+    })
+    .await
+    .ok();
+
+    match ibus::start_ibus_service().await {
+        Ok((connection, _control)) => {
+            info!("Bonolith: IBus service started successfully");
+            // `_control` (session-bus org.bonolith.Control) is held for the
+            // loop's lifetime so its bus name stays claimed.
+            //
+            // Drain a MessageStream to detect ibus-daemon going away.
+            // The previous `loop { monitor_activity().await }` never
+            // returned even when the daemon died, so the process
+            // stayed alive as a zombie holding org.bonolith.Control —
+            // any subsequent install (pkill + `ibus-daemon -drx`)
+            // could not reclaim the name and the word-register
+            // force-enable path went silently dead. MessageStream is
+            // a broadcast subscription, so this doesn't steal
+            // messages from the ObjectServer dispatch.
+            use zbus::export::futures_core::Stream;
+            let mut stream = zbus::MessageStream::from(connection.clone());
+            loop {
+                match poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await {
+                    Some(Ok(_)) => continue,
+                    Some(Err(e)) => {
+                        warn!("Bonolith: IBus message stream error: {}", e);
+                        break;
                     }
-                    info!("Bonolith: exiting after IBus disconnect");
-                    std::process::exit(0);
-                }
-                Err(e) => {
-                    eprintln!("Bonolith: Failed to start IBus service: {}", e);
-                    std::process::exit(1);
+                    None => {
+                        info!("Bonolith: IBus connection closed");
+                        break;
+                    }
                 }
             }
+            info!("Bonolith: exiting after IBus disconnect");
+            std::process::exit(0);
+        }
+        Err(e) => {
+            eprintln!("Bonolith: Failed to start IBus service: {}", e);
+            std::process::exit(1);
         }
     }
 }

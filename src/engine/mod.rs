@@ -25,6 +25,85 @@ use crate::core::{
 };
 use crate::sync::{MutexRecover, RwLockRecover};
 
+// ── Candidate ranking (`effective_score_with` scale) ────────────────────────
+
+/// Dictionary frequencies are divided by this to put them on the ranking
+/// scale: a typical word (3000–9000) lands at 0.3–0.9.
+const FREQUENCY_SCALE: f64 = 10000.0;
+/// Weight of the user-learning score (0.0–1.0) against the scaled
+/// frequency. Learning outweighs any dictionary frequency gap.
+const USER_SCORE_WEIGHT: f64 = 2.0;
+/// Base score of the plain-kana candidate before its own learning is added;
+/// it sits below almost every dictionary entry until the user picks it.
+const KANA_CANDIDATE_BASE_SCORE: f64 = 0.1;
+/// Penalty for an all-katakana surface that differs from the reading
+/// (イイ for いい, テキ for てき): rarely the wanted conversion.
+const KATAKANA_ONLY_PENALTY: f64 = -0.3;
+/// Bonus for a kana surface equal to the reading, by part of speech: lone
+/// particles / auxiliaries (1–2 chars), predicates and adverbs, and nouns
+/// (pronouns such as これ / それ).
+const KANA_FUNCTION_WORD_BONUS: f64 = 0.2;
+const KANA_PREDICATE_BONUS: f64 = 0.15;
+const KANA_NOUN_BONUS: f64 = 0.1;
+/// Longest reading that still counts as a lone particle / auxiliary for
+/// `KANA_FUNCTION_WORD_BONUS`; longer ones are compound merges.
+const LONE_FUNCTION_WORD_MAX_CHARS: usize = 2;
+/// Learned-score boost passed to the segmentation DP is multiplied by this
+/// so it is significant against the DP's segment costs.
+const LEARNED_SEGMENT_BOOST_SCALE: f64 = 10.0;
+
+// ── Segmentation filter (`score_segmentation_heuristic` scale) ──────────────
+
+/// Frequency assumed for a segment with no dictionary candidate.
+const UNKNOWN_SEGMENT_FREQUENCY: f64 = 100.0;
+/// Penalty for a single-char segment that is not a particle / auxiliary
+/// (likely a fragment of a longer word).
+const FRAGMENT_PENALTY: f64 = 1.0;
+/// Scale on the POS connection cost, so a worst-case transition (~8.0)
+/// costs ~2.4 — comparable to a weighted-frequency term but never
+/// dominating it.
+const CONNECTION_COST_WEIGHT: f64 = 0.3;
+/// Penalty per segment, preferring cohesive segmentations.
+const PER_SEGMENT_PENALTY: f64 = 0.5;
+/// Time allowed for the two LLM calls of the segmentation tiebreak.
+const SEGMENTATION_TIEBREAK_BUDGET: Duration = Duration::from_millis(250);
+/// The LLM overrides the heuristic's pick only when it scores the DP's own
+/// segmentation higher by more than this.
+const SEGMENTATION_LLM_OVERRIDE_MARGIN: f64 = 0.15;
+
+// ── LLM rerank (combined score per candidate) ───────────────────────────────
+
+/// Dictionary rank term: 1.0 for the first candidate, falling by up to
+/// this much for the last one reranked.
+const RERANK_RANK_DECAY: f64 = 0.3;
+/// Weights of the dictionary rank term and of the LLM score.
+const RERANK_RANK_WEIGHT: f64 = 0.4;
+const RERANK_LLM_WEIGHT: f64 = 0.6;
+/// Candidates per segment that the LLM scores; the rest keep their order.
+const LLM_RERANK_TOP_N: usize = 5;
+/// Weight on the user-learning magnitude. The user score saturates at 1.0
+/// (~20 selections; ~0.23 at one), so a fully learned surface adds up to
+/// this much — chosen so it can overcome the LLM's max swing (0.6 * 0.6 =
+/// 0.36) when the user has deliberately reinforced a reading, while a
+/// single selection only nudges near-ties.
+const USER_LEARNING_WEIGHT: f64 = 0.5;
+/// When the dictionary's own top entry for a segment is the kana spelling
+/// itself (なる Verb 7405 over 鳴る 2888, ない over 無い …), that is the
+/// function-word / 補助動詞 use. With little context (input starting にな…)
+/// the LLM tends to flip it to a kanji homograph (に鳴る), so the kana top
+/// keeps a small edge; user learning still overrides it.
+const KANA_TOP_KEEP_BONUS: f64 = 0.15;
+/// Wall-clock cap on the whole rerank pass. Per-request timeouts already
+/// bound each HTTP call at 1.5 s, but a multi-segment conversion (say 5
+/// segments × 5 candidates) would amplify that to 37.5 s of a bg thread
+/// holding the LLM lock — long enough that the *next* keystroke's rerank
+/// waits behind it. Match the frontend's own poll budget (~2 s in IBus
+/// spawn_rerank_refresh / Fcitx5 scheduleRerankRefresh) so we never linger
+/// past what the UI is willing to wait for. When the deadline passes we
+/// keep remaining segments in original candidate order (partial rerank)
+/// rather than dropping them — dictionary-derived candidates are still valid.
+const RERANK_TOTAL_BUDGET: Duration = Duration::from_millis(1800);
+
 /// Candidate-ordering bonus (on the `effective_score_with` scale, where
 /// freq/10000 ≈ 0.3–0.9 and user learning is ×2.0) for entries whose POS
 /// matches the one the segmentation DP chose for the span. Large enough to
@@ -226,7 +305,7 @@ fn log_conversion_for_eval(state: &ConversionState) {
     }
     let path = dir.join("conversions.jsonl");
 
-    let ts = std::time::SystemTime::now()
+    let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
@@ -245,7 +324,7 @@ fn log_conversion_for_eval(state: &ConversionState) {
         .collect();
 
     let record = serde_json::json!({
-        "ts": ts,
+        "ts": timestamp,
         "kana": state.kana,
         "composed": state.composed_text(),
         "segments": segments,
@@ -455,6 +534,24 @@ impl SharedCore {
 /// that started before a resize / boundary change moved the bunsetsu).
 type LlmRerankResult = Vec<(String, Vec<String>)>;
 
+/// One segment as the background rerank sees it, snapshotted on the engine
+/// thread by `rerank_input`.
+struct RerankSegmentInput {
+    reading: String,
+    /// Candidates in dictionary order, each with its user-learning score.
+    candidates: Vec<(String, f64)>,
+    /// The dictionary's own top entry is the kana spelling (see
+    /// `KANA_TOP_KEEP_BONUS`).
+    kana_is_dict_top: bool,
+}
+
+impl RerankSegmentInput {
+    /// The candidates as they are, for a segment the pass leaves alone.
+    fn dictionary_order(&self) -> Vec<String> {
+        self.candidates.iter().map(|(s, _)| s.clone()).collect()
+    }
+}
+
 pub struct ConversionEngine {
     romaji: RomajiConverter,
     shared: Arc<SharedCore>,
@@ -535,64 +632,10 @@ impl ConversionEngine {
     /// Start segment-based conversion (space key pressed).
     /// Returns the conversion state if successful.
     pub fn start_conversion(&mut self) -> Option<&ConversionState> {
-        // Non-destructive precheck: only flush if there is already
-        // committed output OR the pending buffer is a lone "n" (the
-        // sole case where flush produces kana). Without this guard,
-        // a Space on a mid-syllable buffer like "k" / "ky" silently
-        // dropped the buffer, returned None, and let dispatch pass
-        // Space through to the app — while the client's preedit
-        // still displayed "k" until the next redraw, so the next
-        // 'a' produced "あ" instead of "か". Leaving the buffer
-        // intact lets the caller consume Space as a no-op and the
-        // user keeps building the syllable.
-        let flush_would_produce_kana = self.romaji.buffer() == "n";
-        if self.romaji.output().is_empty() && !flush_would_produce_kana {
-            return None;
-        }
-        // Snapshot the pending buffer BEFORE flush drops it, so
-        // cancel_conversion can restore "m" (from "vim → Space → Esc")
-        // and commit_conversion can re-inject it as buffered input for
-        // the user's next syllable (Mozc parity — bug [16] symmetric
-        // to [15]'s F-key path). "n" flushes to "ん" so nothing
-        // survives; every other non-empty buffer is a real mid-syllable
-        // that would otherwise vanish.
-        let pending_from_romaji = if self.romaji.buffer() == "n" {
-            String::new()
-        } else {
-            self.romaji.buffer().to_string()
-        };
-        // Also snapshot raw_input BEFORE flush — flush invalidates it
-        // whenever the pending buffer is non-empty (VIM leaves "m"
-        // pending), and a stale None here means state.raw_input=None
-        // for the single-segment case below, forcing F9/F10 to derive
-        // from kana and losing case ("VIM" Space → "ゔぃ" reading →
-        // F9 emitted "ＶＩ" instead of "ＶＩＭ"; F10 emitted "vi"
-        // instead of "vim"). Mirrors the pre-flush snapshot in
-        // `start_kana_conversion` (F-key path).
-        let raw_input_snapshot = self.romaji.raw_input().map(str::to_string);
-        self.romaji.flush();
-        let kana = self.romaji.output().to_string();
-        if kana.is_empty() {
-            return None;
-        }
+        let (kana, pending_from_romaji, raw_input_snapshot) = self.flush_for_conversion()?;
 
         let dict = self.shared.dictionary.read_recover();
-        let segments = {
-            let user_scorer = self.shared.user_scorer.lock_recover();
-            dict.segment_with_boost(&kana, |reading, entries| {
-                // Don't boost single-char segments — learned single-kana scores (の, が, い...)
-                // are very high and distort segmentation by encouraging excessive splitting.
-                if reading.chars().count() <= 1 {
-                    return 0.0;
-                }
-                entries
-                    .iter()
-                    .map(|e| user_scorer.score(reading, &e.surface))
-                    .fold(0.0_f64, f64::max)
-                    * 10.0 // Scale boost to be significant vs segment cost
-            })
-            // user_scorer lock released here
-        };
+        let segments = self.segment_with_learning(&kana, &dict);
         if segments.is_empty() {
             return None;
         }
@@ -603,99 +646,12 @@ impl ConversionEngine {
         let (segments, heuristic_only_segments) = self.filter_segmentation(segments, &kana, &dict);
 
         let mut segment_states = self.build_segment_states(&segments);
-
-        // If the user has previously re-segmented this exact kana into a
-        // different layout, override the DP output with their learned
-        // preference. Guarded by exact-match on the whole kana (see
-        // A案 in the design discussion) so a mistake on "ものがきになる"
-        // doesn't leak into unrelated inputs like "ものがきになった".
-        // Boundaries beyond kana length are validated defensively;
-        // corrupt DB rows fall back to the DP result.
-        let kana_char_len = kana.chars().count();
-        let learned = {
-            let scorer = self.shared.user_scorer.lock_recover();
-            scorer.lookup_segmentation(&kana).map(|v| v.to_vec())
-        };
-        // Track whether the initial layout the user is about to see
-        // came from a learned segmentation — commit_conversion needs
-        // this so a re-hit that leaves the layout unchanged still
-        // reinforces the count on `user_segmentations`. Without the
-        // signal, `final == initial` looked identical to "no learn
-        // applied" and record_segmentation never fired again after
-        // the very first record → cap eviction ordered rows by an
-        // effectively-FIFO key (bug [2] in Fable-5 review 2026-08-31).
-        let mut initial_from_learned = false;
-        if let Some(learned) = learned {
-            let valid = learned
-                .iter()
-                .all(|&b| b > 0 && b < kana_char_len)
-                && learned.windows(2).all(|w| w[0] < w[1]);
-            // Track three boundary layouts (Devin PR #7 [D3]):
-            //   - `chosen_boundaries`: what filter_segmentation actually
-            //     picked (may be base after an LLM veto).
-            //   - `heuristic_boundaries`: what the DP would output with
-            //     LLM off — deterministic w.r.t. llama-server state.
-            //   - `learned`: the user's saved preference.
-            //
-            // Override: apply learned whenever it differs from the
-            // chosen layout (the layout the user is about to see). The
-            // learned preference wins over both heuristic and LLM
-            // veto — [8]'s "heuristic_only != learned" gate silently
-            // ignored learned in the LLM-veto-agrees-with-learned
-            // case, so the user's preference was neither applied nor
-            // preserved (Devin [D3]).
-            //
-            // Self-clean: only when learned == chosen AND chosen ==
-            // heuristic_only. Both conditions together keep it (a)
-            // safe — learned is truly redundant, matches what would
-            // be picked with or without LLM — and (b) deterministic —
-            // the forget doesn't hinge on the LLM's per-session mood.
-            let chosen_boundaries = boundaries_of(&segment_states);
-            let heuristic_boundaries = heuristic_only_segments
-                .iter()
-                .skip(1)
-                .map(|s| s.start)
-                .collect::<Vec<_>>();
-            let learned_matches_chosen = learned == chosen_boundaries;
-            let learned_matches_heuristic = learned == heuristic_boundaries;
-            if valid && !learned_matches_chosen {
-                // Override chosen with the user's learned layout — the
-                // saved preference wins over LLM veto too. Marking
-                // initial_from_learned lets commit_conversion reinforce
-                // the row's count on this hit (bug [2]).
-                if let Some(rebuilt) = segments_from_boundaries(&kana, &learned, &dict) {
-                    segment_states = self.build_segment_states(&rebuilt);
-                    initial_from_learned = true;
-                }
-            } else if learned_matches_chosen && learned_matches_heuristic {
-                // Self-cleaning (bug [23]): the learned layout now
-                // matches what the DP segmenter would produce on its
-                // own — the dictionary caught up, or the user resized
-                // back to the default and committed. Gated on
-                // heuristic-only agreement so the forget stays
-                // deterministic across llama-server up/down (bug [8]),
-                // AND on chosen agreement so a session where LLM
-                // pushed us to learned doesn't drop the row that made
-                // that outcome match (Devin [D3]).
-                let mut scorer = self
-                    .shared
-                    .user_scorer
-                    .lock_recover();
-                scorer.forget_segmentation(&kana);
-            } else if valid && learned_matches_chosen {
-                // learned == chosen but != heuristic_only. The LLM
-                // vetoed heuristic and coincidentally landed on
-                // learned. The row is not overriding anything this
-                // time (chosen already matches), but it IS still
-                // valuable — the next session with LLM off would
-                // pick heuristic_only, so learned is what keeps the
-                // layout stable across llama-server state. Reinforce
-                // it via initial_from_learned so commit_conversion
-                // bumps the count and eviction reflects real usage
-                // (Devin PR #7 [R2-7]).
-                initial_from_learned = true;
-            }
-        }
+        let initial_from_learned = self.apply_learned_segmentation(
+            &kana,
+            &dict,
+            &mut segment_states,
+            &heuristic_only_segments,
+        );
         drop(dict);
 
         let initial_boundaries = boundaries_of(&segment_states);
@@ -737,6 +693,177 @@ impl ConversionEngine {
         self.trigger_llm_rerank();
 
         self.conversion.as_ref()
+    }
+
+    /// Flush the romaji buffer for a Space conversion. Returns the kana to
+    /// convert, the pending buffer the flush dropped, and the raw input as
+    /// typed — or `None` (buffer left intact) when there is nothing to convert.
+    fn flush_for_conversion(&mut self) -> Option<(String, String, Option<String>)> {
+        // Non-destructive precheck: only flush if there is already
+        // committed output OR the pending buffer is a lone "n" (the
+        // sole case where flush produces kana). Without this guard,
+        // a Space on a mid-syllable buffer like "k" / "ky" silently
+        // dropped the buffer, returned None, and let dispatch pass
+        // Space through to the app — while the client's preedit
+        // still displayed "k" until the next redraw, so the next
+        // 'a' produced "あ" instead of "か". Leaving the buffer
+        // intact lets the caller consume Space as a no-op and the
+        // user keeps building the syllable.
+        let flush_would_produce_kana = self.romaji.buffer() == "n";
+        if self.romaji.output().is_empty() && !flush_would_produce_kana {
+            return None;
+        }
+        // Snapshot the pending buffer BEFORE flush drops it, so
+        // cancel_conversion can restore "m" (from "vim → Space → Esc")
+        // and commit_conversion can re-inject it as buffered input for
+        // the user's next syllable (Mozc parity — bug [16] symmetric
+        // to [15]'s F-key path). "n" flushes to "ん" so nothing
+        // survives; every other non-empty buffer is a real mid-syllable
+        // that would otherwise vanish.
+        let pending_from_romaji = if self.romaji.buffer() == "n" {
+            String::new()
+        } else {
+            self.romaji.buffer().to_string()
+        };
+        // Also snapshot raw_input BEFORE flush — flush invalidates it
+        // whenever the pending buffer is non-empty (VIM leaves "m"
+        // pending), and a stale None here means state.raw_input=None
+        // for the single-segment case below, forcing F9/F10 to derive
+        // from kana and losing case ("VIM" Space → "ゔぃ" reading →
+        // F9 emitted "ＶＩ" instead of "ＶＩＭ"; F10 emitted "vi"
+        // instead of "vim"). Mirrors the pre-flush snapshot in
+        // `start_kana_conversion` (F-key path).
+        let raw_input_snapshot = self.romaji.raw_input().map(str::to_string);
+        self.romaji.flush();
+        let kana = self.romaji.output().to_string();
+        if kana.is_empty() {
+            return None;
+        }
+        Some((kana, pending_from_romaji, raw_input_snapshot))
+    }
+
+    /// Run the segmentation DP with the user's learned word scores as a
+    /// boost, so words the user picks often hold together as one segment.
+    fn segment_with_learning(&self, kana: &str, dict: &Dictionary) -> Vec<Segment> {
+        let user_scorer = self.shared.user_scorer.lock_recover();
+        dict.segment_with_boost(kana, |reading, entries| {
+            // Don't boost single-char segments — learned single-kana scores (の, が, い...)
+            // are very high and distort segmentation by encouraging excessive splitting.
+            if reading.chars().count() <= 1 {
+                return 0.0;
+            }
+            entries
+                .iter()
+                .map(|e| user_scorer.score(reading, &e.surface))
+                .fold(0.0_f64, f64::max)
+                * LEARNED_SEGMENT_BOOST_SCALE
+        })
+    }
+
+    /// Apply the layout the user taught for this exact kana, if any.
+    /// Replaces `segment_states` when the learned boundaries differ from the
+    /// chosen ones, forgets a learned layout the segmenter now produces by
+    /// itself, and returns whether the layout shown came from learning.
+    fn apply_learned_segmentation(
+        &self,
+        kana: &str,
+        dict: &Dictionary,
+        segment_states: &mut Vec<SegmentState>,
+        heuristic_only_segments: &[Segment],
+    ) -> bool {
+        // If the user has previously re-segmented this exact kana into a
+        // different layout, override the DP output with their learned
+        // preference. Guarded by exact-match on the whole kana (see
+        // A案 in the design discussion) so a mistake on "ものがきになる"
+        // doesn't leak into unrelated inputs like "ものがきになった".
+        // Boundaries beyond kana length are validated defensively;
+        // corrupt DB rows fall back to the DP result.
+        let kana_char_len = kana.chars().count();
+        let learned = {
+            let scorer = self.shared.user_scorer.lock_recover();
+            scorer.lookup_segmentation(kana).map(|v| v.to_vec())
+        };
+        // Track whether the initial layout the user is about to see
+        // came from a learned segmentation — commit_conversion needs
+        // this so a re-hit that leaves the layout unchanged still
+        // reinforces the count on `user_segmentations`. Without the
+        // signal, `final == initial` looked identical to "no learn
+        // applied" and record_segmentation never fired again after
+        // the very first record → cap eviction ordered rows by an
+        // effectively-FIFO key (bug [2] in Fable-5 review 2026-08-31).
+        let mut initial_from_learned = false;
+        if let Some(learned) = learned {
+            let valid = learned
+                .iter()
+                .all(|&b| b > 0 && b < kana_char_len)
+                && learned.windows(2).all(|w| w[0] < w[1]);
+            // Track three boundary layouts (Devin PR #7 [D3]):
+            //   - `chosen_boundaries`: what filter_segmentation actually
+            //     picked (may be base after an LLM veto).
+            //   - `heuristic_boundaries`: what the DP would output with
+            //     LLM off — deterministic w.r.t. llama-server state.
+            //   - `learned`: the user's saved preference.
+            //
+            // Override: apply learned whenever it differs from the
+            // chosen layout (the layout the user is about to see). The
+            // learned preference wins over both heuristic and LLM
+            // veto — [8]'s "heuristic_only != learned" gate silently
+            // ignored learned in the LLM-veto-agrees-with-learned
+            // case, so the user's preference was neither applied nor
+            // preserved (Devin [D3]).
+            //
+            // Self-clean: only when learned == chosen AND chosen ==
+            // heuristic_only. Both conditions together keep it (a)
+            // safe — learned is truly redundant, matches what would
+            // be picked with or without LLM — and (b) deterministic —
+            // the forget doesn't hinge on the LLM's per-session mood.
+            let chosen_boundaries = boundaries_of(segment_states);
+            let heuristic_boundaries = heuristic_only_segments
+                .iter()
+                .skip(1)
+                .map(|s| s.start)
+                .collect::<Vec<_>>();
+            let learned_matches_chosen = learned == chosen_boundaries;
+            let learned_matches_heuristic = learned == heuristic_boundaries;
+            if valid && !learned_matches_chosen {
+                // Override chosen with the user's learned layout — the
+                // saved preference wins over LLM veto too. Marking
+                // initial_from_learned lets commit_conversion reinforce
+                // the row's count on this hit (bug [2]).
+                if let Some(rebuilt) = segments_from_boundaries(kana, &learned, dict) {
+                    *segment_states = self.build_segment_states(&rebuilt);
+                    initial_from_learned = true;
+                }
+            } else if learned_matches_chosen && learned_matches_heuristic {
+                // Self-cleaning (bug [23]): the learned layout now
+                // matches what the DP segmenter would produce on its
+                // own — the dictionary caught up, or the user resized
+                // back to the default and committed. Gated on
+                // heuristic-only agreement so the forget stays
+                // deterministic across llama-server up/down (bug [8]),
+                // AND on chosen agreement so a session where LLM
+                // pushed us to learned doesn't drop the row that made
+                // that outcome match (Devin [D3]).
+                let mut scorer = self
+                    .shared
+                    .user_scorer
+                    .lock_recover();
+                scorer.forget_segmentation(kana);
+            } else if valid && learned_matches_chosen {
+                // learned == chosen but != heuristic_only. The LLM
+                // vetoed heuristic and coincidentally landed on
+                // learned. The row is not overriding anything this
+                // time (chosen already matches), but it IS still
+                // valuable — the next session with LLM off would
+                // pick heuristic_only, so learned is what keeps the
+                // layout stable across llama-server state. Reinforce
+                // it via initial_from_learned so commit_conversion
+                // bumps the count and eviction reflects real usage
+                // (Devin PR #7 [R2-7]).
+                initial_from_learned = true;
+            }
+        }
+        initial_from_learned
     }
 
     /// Get the current conversion state.
@@ -944,7 +1071,7 @@ impl ConversionEngine {
     /// Creates a single-segment conversion with hiragana, katakana, half-width katakana,
     /// half-width romaji, and full-width romaji as candidates, and selects the one matching the requested form.
     /// form: 0 = hiragana, 1 = katakana, 2 = half-width katakana, 3 = half-width romaji, 4 = full-width romaji
-    pub fn start_kana_conversion(&mut self, form: usize) -> Option<&ConversionState> {
+    pub fn start_kana_conversion(&mut self, form: KanaForm) -> Option<&ConversionState> {
         // Capture pending romaji buffer (e.g. lone "m" from "vim") BEFORE
         // flush drops it. `preedit()` already shows kana+buffer ("ゔぃm"),
         // so the user expects the buffer chars to survive into every
@@ -968,13 +1095,13 @@ impl ConversionEngine {
 
         let katakana = crate::core::romaji::hiragana_to_katakana(&kana);
         let half_katakana = crate::core::romaji::hiragana_to_halfwidth_katakana(&kana);
-        let (romaji, fw_romaji) = match raw_input.as_deref() {
+        let (romaji, fullwidth_romaji) = match raw_input.as_deref() {
             Some(raw) if !raw.is_empty() => {
-                let fw: String = raw
+                let fullwidth: String = raw
                     .chars()
                     .map(|c| crate::core::romaji::to_fullwidth_char(c).unwrap_or(c))
                     .collect();
-                (raw.to_string(), fw)
+                (raw.to_string(), fullwidth)
             }
             _ => (
                 crate::core::romaji::hiragana_to_romaji(&kana),
@@ -982,22 +1109,29 @@ impl ConversionEngine {
             ),
         };
 
-        // Look up the requested form BEFORE deduping. The old code deduped
-        // the vec first and then indexed by `form`, so on strings whose
-        // renderings collide — e.g. "ー" where kana==katakana == "ー" —
-        // F8 (form=2, half-width katakana) mapped to index 2 of the deduped
-        // list, which was the ASCII "-", not "ｰ".
-        let forms = [kana.clone(), katakana, half_katakana, romaji, fw_romaji];
+        // Candidate order: hiragana, katakana, half-width katakana, romaji,
+        // full-width romaji. Look up the requested form BEFORE deduping. The
+        // old code deduped the vec first and then indexed by position, so on
+        // strings whose renderings collide — e.g. "ー" where kana==katakana
+        // == "ー" — F8 (half-width katakana, 3rd) mapped to the 3rd entry of
+        // the deduped list, which was the ASCII "-", not "ｰ".
+        let forms = [
+            (KanaForm::Hiragana, kana.clone()),
+            (KanaForm::Katakana, katakana),
+            (KanaForm::HalfwidthKatakana, half_katakana),
+            (KanaForm::Romaji, romaji),
+            (KanaForm::FullwidthRomaji, fullwidth_romaji),
+        ];
         let selected_text = forms
-            .get(form)
-            .cloned()
-            .unwrap_or_else(|| forms[0].clone());
+            .iter()
+            .find(|(f, _)| *f == form)
+            .map_or_else(|| kana.clone(), |(_, text)| text.clone());
 
         let mut candidates: Vec<String> = Vec::with_capacity(forms.len());
         let mut seen = std::collections::HashSet::new();
-        for f in forms.iter() {
-            if seen.insert(f.clone()) {
-                candidates.push(f.clone());
+        for (_, text) in forms.iter() {
+            if seen.insert(text.clone()) {
+                candidates.push(text.clone());
             }
         }
 
@@ -1013,7 +1147,7 @@ impl ConversionEngine {
                 start: 0,
                 candidates,
                 selected,
-                user_selected: form != 0,
+                user_selected: form != KanaForm::Hiragana,
             }],
             focus: 0,
             // Snapshot the raw input so a subsequent F9/F10 form swap
@@ -1267,7 +1401,7 @@ impl ConversionEngine {
         // frequently selected kana forms can outrank kanji entries.
         if candidates.is_empty() || !candidates.iter().any(|c| c == reading) {
             let kana_user = user_scorer.score(reading, reading);
-            let kana_score = kana_user * 2.0 + 0.1; // small base + user learning
+            let kana_score = kana_user * USER_SCORE_WEIGHT + KANA_CANDIDATE_BASE_SCORE;
             let insert_pos = entries
                 .iter()
                 .position(|e| score(e.borrow()) < kana_score)
@@ -1284,42 +1418,7 @@ impl ConversionEngine {
             Some(s) => s,
             None => return,
         };
-
-        // Collect segment info needed for background scoring. Snapshot each
-        // candidate's user-learning score here (we're on the engine thread and
-        // can lock the scorer); the rerank itself runs on a background thread
-        // and uses the magnitude directly, so repeated selections keep adding
-        // weight instead of saturating once the surface reaches rank 0.
-        let seg_info: Vec<(String, Vec<(String, f64)>)> = {
-            let user_scorer = self.shared.user_scorer.lock_recover();
-            state
-                .segments
-                .iter()
-                .map(|seg| {
-                    let cands = seg
-                        .candidates
-                        .iter()
-                        .map(|s| (s.clone(), user_scorer.score(&seg.reading, s)))
-                        .collect();
-                    (seg.reading.clone(), cands)
-                })
-                .collect()
-        };
-        // Per segment: does the dictionary itself (raw frequency, before the
-        // engine's surface adjustments) rank the kana spelling first? See
-        // KANA_TOP_KEEP_BONUS.
-        let dict_kana_top: Vec<bool> = {
-            let dict = self.shared.dictionary.read_recover();
-            state
-                .segments
-                .iter()
-                .map(|seg| {
-                    dict.lookup(&seg.reading)
-                        .first()
-                        .is_some_and(|e| e.surface == seg.reading)
-                })
-                .collect()
-        };
+        let input = self.rerank_input(state);
 
         let shared = self.shared.clone();
         let result_slot = self.llm_rerank_result.clone();
@@ -1350,268 +1449,261 @@ impl ConversionEngine {
                 // (or at least the next one, if we snapshot right
                 // after).
                 shared.drain_pending_llm_context(&mut llm);
-                let committed_context = llm.context().to_string();
-                // Skip the whole pass when the scorer is in its failure
-                // cooldown: every score() call would return the neutral
-                // fallback and, mixed with any successful score, would
-                // reorder candidates arbitrarily. Keeping dictionary order
-                // is a strictly better answer than a half-informed shuffle
-                // (Devin 2026-08-30 #12).
-                if !llm.is_scorer_available() {
-                    log::debug!(
-                        "LLM rerank skipped: scorer unavailable (cooldown active) — keeping dictionary order",
-                    );
-                    return seg_info
-                        .iter()
-                        .map(|(reading, candidates)| {
-                            (
-                                reading.clone(),
-                                candidates.iter().map(|(s, _)| s.clone()).collect(),
-                            )
-                        })
-                        .collect::<Vec<(String, Vec<String>)>>();
-                }
-                // running_context accumulates chosen candidates as we go through segments.
-                // Start empty — committed_context is passed separately to score_with_context.
-                let mut preceding_text = String::new();
-
-                const LLM_RERANK_TOP_N: usize = 5;
-                // Weight on the user-learning magnitude. The user score
-                // saturates at 1.0 (~20 selections; ~0.23 at one), so a fully
-                // learned surface adds up to this much — chosen so it can
-                // overcome the LLM's max swing (0.6 * 0.6 = 0.36) when the user
-                // has deliberately reinforced a reading, while a single
-                // selection only nudges near-ties.
-                const USER_LEARNING_WEIGHT: f64 = 0.5;
-                // When the dictionary's own top entry for a segment is the
-                // kana spelling itself (なる Verb 7405 over 鳴る 2888, ない
-                // over 無い …), that is the function-word / 補助動詞 use.
-                // With little context (input starting にな…) the LLM tends
-                // to flip it to a kanji homograph (に鳴る), so the kana top
-                // keeps a small edge; user learning still overrides it.
-                const KANA_TOP_KEEP_BONUS: f64 = 0.15;
-                // Wall-clock cap on the whole rerank pass. Per-request
-                // timeouts already bound each HTTP call at 1.5 s, but a
-                // multi-segment conversion (say 5 segments × 5 candidates)
-                // would amplify that to 37.5 s of a bg thread holding
-                // the LLM lock — long enough that the *next* keystroke's
-                // rerank waits behind it. Match the frontend's own poll
-                // budget (~2 s in IBus spawn_rerank_refresh / Fcitx5
-                // scheduleRerankRefresh) so we never linger past what
-                // the UI is willing to wait for. When the deadline
-                // passes we keep remaining segments in original
-                // candidate order (partial rerank) rather than dropping
-                // them — dictionary-derived candidates are still valid.
-                const RERANK_TOTAL_BUDGET: Duration = Duration::from_millis(1800);
-                let deadline = Instant::now() + RERANK_TOTAL_BUDGET;
-                let mut reranked_segments: Vec<(String, Vec<String>)> = Vec::new();
-
-                for (seg_idx, (reading, candidates)) in seg_info.iter().enumerate() {
-                    let kana_is_dict_top = dict_kana_top.get(seg_idx).copied().unwrap_or(false);
-                    // A per-segment score() failure inside score_by_logprob
-                    // arms the cooldown; from that point the scorer would
-                    // hand back the neutral fallback for every remaining
-                    // segment. Stop reranking once that happens so the
-                    // subsequent segments stay in their dictionary order
-                    // instead of getting silently shuffled by a mix of real
-                    // and fallback scores.
-                    if !llm.is_scorer_available() {
-                        log::debug!(
-                            "LLM rerank halted mid-pass at segment '{}' — scorer unavailable, keeping dictionary order for remaining",
-                            reading,
-                        );
-                        preceding_text.push_str(&candidates[0].0);
-                        reranked_segments.push((
-                            reading.clone(),
-                            candidates.iter().map(|(s, _)| s.clone()).collect(),
-                        ));
-                        continue;
-                    }
-                    if Instant::now() >= deadline {
-                        log::debug!(
-                            "LLM rerank budget spent ({}ms) — segment '{}' and remaining kept in original order",
-                            RERANK_TOTAL_BUDGET.as_millis(),
-                            reading,
-                        );
-                        preceding_text.push_str(&candidates[0].0);
-                        reranked_segments.push((
-                            reading.clone(),
-                            candidates.iter().map(|(s, _)| s.clone()).collect(),
-                        ));
-                        continue;
-                    }
-                    if candidates.len() > 1 && reading.chars().count() >= 2 {
-                        let rerank_count = candidates.len().min(LLM_RERANK_TOP_N);
-                        // Context = committed text + preceding segments' chosen candidates
-                        let context = format!("{}{}", committed_context, preceding_text);
-                        // Score each candidate imperatively so we can break on
-                        // the wall-clock deadline. Without an inner check, a
-                        // hung llama-server let one segment run all 5
-                        // top-N HTTP calls (each up to 1.5 s per-request
-                        // timeout) — ~7.5 s while holding shared.llm.
-                        // The top-of-loop deadline only fires at segment
-                        // boundaries, so it was useless for a single-segment
-                        // conversion. Check between candidates so the pass
-                        // exits at most one 1.5 s HTTP hang past the deadline.
-                        let mut top_with_scores: Vec<(usize, f64)> =
-                            Vec::with_capacity(rerank_count);
-                        let mut budget_hit = false;
-                        let mut scorer_lost = false;
-                        for i in 0..rerank_count {
-                            if Instant::now() >= deadline {
-                                budget_hit = true;
-                                break;
-                            }
-                            let (surface, user) = &candidates[i];
-                            let llm_score = Self::rerank_llm_score(reading, surface, || {
-                                llm.score_with_context(&context, surface)
-                            });
-                            // A mid-loop score() that armed the cooldown
-                            // means every remaining candidate for this
-                            // segment would return the neutral fallback,
-                            // ranking real scores against a placeholder.
-                            // Discard the partial and let the segment fall
-                            // through to dictionary order.
-                            if !llm.is_scorer_available() {
-                                scorer_lost = true;
-                                break;
-                            }
-                            let rank_base = 1.0 - (i as f64 / rerank_count as f64) * 0.3;
-                            let kana_keep = if i == 0 && kana_is_dict_top && surface == reading {
-                                KANA_TOP_KEEP_BONUS
-                            } else {
-                                0.0
-                            };
-                            let combined = rank_base * 0.4
-                                + llm_score * 0.6
-                                + user * USER_LEARNING_WEIGHT
-                                + kana_keep;
-                            top_with_scores.push((i, combined));
-                        }
-                        if scorer_lost {
-                            log::debug!(
-                                "LLM rerank aborted mid-segment '{}' — scorer entered cooldown, keeping dictionary order",
-                                reading,
-                            );
-                            preceding_text.push_str(&candidates[0].0);
-                            reranked_segments.push((
-                                reading.clone(),
-                                candidates.iter().map(|(s, _)| s.clone()).collect(),
-                            ));
-                            continue;
-                        }
-                        if budget_hit {
-                            // Partial scores would order this segment
-                            // against candidates that were never scored.
-                            // Keep the original dictionary order and let
-                            // subsequent segments fall through the
-                            // top-of-loop deadline check.
-                            log::debug!(
-                                "LLM rerank budget spent mid-segment '{}' — keeping original order",
-                                reading,
-                            );
-                            preceding_text.push_str(&candidates[0].0);
-                            reranked_segments.push((
-                                reading.clone(),
-                                candidates.iter().map(|(s, _)| s.clone()).collect(),
-                            ));
-                            continue;
-                        }
-                        top_with_scores.sort_by(|a, b| {
-                            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-                        });
-
-                        let mut reranked: Vec<String> = top_with_scores
-                            .iter()
-                            .map(|(idx, _)| candidates[*idx].0.clone())
-                            .collect();
-                        reranked
-                            .extend(candidates[rerank_count..].iter().map(|(s, _)| s.clone()));
-
-                        log::debug!(
-                            "LLM rerank segment '{}': top='{}'",
-                            reading,
-                            reranked[0],
-                        );
-
-                        preceding_text.push_str(&reranked[0]);
-                        reranked_segments.push((reading.clone(), reranked));
-                    } else {
-                        preceding_text.push_str(&candidates[0].0);
-                        reranked_segments.push((
-                            reading.clone(),
-                            candidates.iter().map(|(s, _)| s.clone()).collect(),
-                        ));
-                    }
-                }
-
-                reranked_segments
+                Self::rerank_segments(&llm, &input)
             }));
-
-            // Gate slot-store and panic-recovery on the pass still being
-            // current. Without this check, an old worker that outlived its
-            // trigger could either (a) overwrite a newer pass's result in
-            // the slot (later discarded by the alignment guard, leaving
-            // `rerank_inflight` latched at true), or (b) clear
-            // `rerank_inflight` on panic while a newer pass is still
-            // running — the frontend then stops polling and misses the
-            // valid result.
-            let current_gen = generation.load(Ordering::Acquire);
-            if current_gen != my_gen {
-                log::debug!(
-                    "LLM rerank pass {} superseded by {} — dropping result",
-                    my_gen,
-                    current_gen,
-                );
-                return;
-            }
-            match result {
-                Ok(reranked) => {
-                    let mut slot = result_slot.lock_recover();
-                    // Re-check under the slot lock: a trigger could have fired
-                    // between the load above and here. Tagging the result with
-                    // `my_gen` lets `apply_llm_rerank` drop it silently if it
-                    // has been superseded before the frontend picks it up.
-                    if generation.load(Ordering::Acquire) == my_gen {
-                        *slot = Some((my_gen, reranked));
-                        log::info!("LLM background reranking complete");
-                    } else {
-                        log::debug!(
-                            "LLM rerank pass {} superseded before store — dropping result",
-                            my_gen,
-                        );
-                    }
-                }
-                Err(_) => {
-                    log::warn!("LLM background reranking panicked, discarding results");
-                    // Without this, `rerank_inflight` stays true until the
-                    // next conversion overwrites it, so the current pass's
-                    // poll-refresh loop burns ~2 s waiting for a result the
-                    // panicked thread will never produce.
-                    //
-                    // Generation guard: only clear the inflight flag while
-                    // we are still the current pass. Without the re-check
-                    // under the (implicit) generation ordering, an older
-                    // panicked worker could clear a newer pass's flag —
-                    // the current-gen check at line 1387 gates the whole
-                    // arm, but a `trigger_llm_rerank` firing between that
-                    // load and this store can still race. Re-load under
-                    // the slot lock (mirror of the Ok arm) so a newer
-                    // pass's inflight stays true (Fable-5 review D-group
-                    // #14 residue).
-                    let slot = result_slot.lock_recover();
-                    if generation.load(Ordering::Acquire) == my_gen {
-                        inflight.store(false, Ordering::Relaxed);
-                    } else {
-                        log::debug!(
-                            "LLM rerank pass {} panicked but superseded before clear — leaving inflight alone",
-                            my_gen,
-                        );
-                    }
-                    drop(slot);
-                }
-            }
+            Self::store_rerank_result(result, &result_slot, &inflight, &generation, my_gen);
         });
+    }
+
+    /// Snapshot what the background rerank needs from the engine thread.
+    ///
+    /// Each candidate's user-learning score is read here (we're on the engine
+    /// thread and can lock the scorer); the rerank itself runs on a background
+    /// thread and uses the magnitude directly, so repeated selections keep
+    /// adding weight instead of saturating once the surface reaches rank 0.
+    fn rerank_input(&self, state: &ConversionState) -> Vec<RerankSegmentInput> {
+        // The two locks are taken one after the other, never held together.
+        let scored: Vec<Vec<(String, f64)>> = {
+            let user_scorer = self.shared.user_scorer.lock_recover();
+            state
+                .segments
+                .iter()
+                .map(|seg| {
+                    seg.candidates
+                        .iter()
+                        .map(|s| (s.clone(), user_scorer.score(&seg.reading, s)))
+                        .collect()
+                })
+                .collect()
+        };
+        let dict = self.shared.dictionary.read_recover();
+        state
+            .segments
+            .iter()
+            .zip(scored)
+            .map(|(seg, candidates)| RerankSegmentInput {
+                reading: seg.reading.clone(),
+                candidates,
+                // Does the dictionary itself (raw frequency, before the
+                // engine's surface adjustments) rank the kana spelling
+                // first? See KANA_TOP_KEEP_BONUS.
+                kana_is_dict_top: dict
+                    .lookup(&seg.reading)
+                    .first()
+                    .is_some_and(|e| e.surface == seg.reading),
+            })
+            .collect()
+    }
+
+    /// Rerank every segment against the committed context and the text
+    /// chosen for the segments before it, within `RERANK_TOTAL_BUDGET`.
+    /// Segments the LLM can't score keep their dictionary order.
+    fn rerank_segments(llm: &LlmEngine, input: &[RerankSegmentInput]) -> LlmRerankResult {
+        let committed_context = llm.context().to_string();
+        // Skip the whole pass when the scorer is in its failure
+        // cooldown: every score() call would return the neutral
+        // fallback and, mixed with any successful score, would
+        // reorder candidates arbitrarily. Keeping dictionary order
+        // is a strictly better answer than a half-informed shuffle
+        // (Devin 2026-08-30 #12).
+        if !llm.is_scorer_available() {
+            log::debug!(
+                "LLM rerank skipped: scorer unavailable (cooldown active) — keeping dictionary order",
+            );
+            return input
+                .iter()
+                .map(|seg| (seg.reading.clone(), seg.dictionary_order()))
+                .collect();
+        }
+        // running_context accumulates chosen candidates as we go through segments.
+        // Start empty — committed_context is passed separately to score_with_context.
+        let mut preceding_text = String::new();
+        let deadline = Instant::now() + RERANK_TOTAL_BUDGET;
+        let mut reranked_segments: LlmRerankResult = Vec::new();
+
+        for seg in input {
+            let reading = &seg.reading;
+            // A per-segment score() failure inside score_by_logprob
+            // arms the cooldown; from that point the scorer would
+            // hand back the neutral fallback for every remaining
+            // segment. Stop reranking once that happens so the
+            // subsequent segments stay in their dictionary order
+            // instead of getting silently shuffled by a mix of real
+            // and fallback scores.
+            let order = if !llm.is_scorer_available() {
+                log::debug!(
+                    "LLM rerank halted mid-pass at segment '{}' — scorer unavailable, keeping dictionary order for remaining",
+                    reading,
+                );
+                seg.dictionary_order()
+            } else if Instant::now() >= deadline {
+                log::debug!(
+                    "LLM rerank budget spent ({}ms) — segment '{}' and remaining kept in original order",
+                    RERANK_TOTAL_BUDGET.as_millis(),
+                    reading,
+                );
+                seg.dictionary_order()
+            } else if seg.candidates.len() > 1 && reading.chars().count() >= 2 {
+                // Context = committed text + preceding segments' chosen candidates
+                let context = format!("{}{}", committed_context, preceding_text);
+                Self::rerank_segment(llm, &context, seg, deadline)
+                    .unwrap_or_else(|| seg.dictionary_order())
+            } else {
+                seg.dictionary_order()
+            };
+            preceding_text.push_str(&order[0]);
+            reranked_segments.push((reading.clone(), order));
+        }
+        reranked_segments
+    }
+
+    /// Rerank the top `LLM_RERANK_TOP_N` candidates of one segment by the
+    /// combined dictionary-rank / LLM / learning score. `None` when the pass
+    /// must keep this segment's dictionary order: the deadline passed or the
+    /// scorer dropped out before every top candidate was scored.
+    fn rerank_segment(
+        llm: &LlmEngine,
+        context: &str,
+        seg: &RerankSegmentInput,
+        deadline: Instant,
+    ) -> Option<Vec<String>> {
+        let reading = &seg.reading;
+        let candidates = &seg.candidates;
+        let rerank_count = candidates.len().min(LLM_RERANK_TOP_N);
+        // Score each candidate imperatively so we can break on
+        // the wall-clock deadline. Without an inner check, a
+        // hung llama-server let one segment run all 5
+        // top-N HTTP calls (each up to 1.5 s per-request
+        // timeout) — ~7.5 s while holding shared.llm.
+        // The top-of-loop deadline only fires at segment
+        // boundaries, so it was useless for a single-segment
+        // conversion. Check between candidates so the pass
+        // exits at most one 1.5 s HTTP hang past the deadline.
+        let mut top_with_scores: Vec<(usize, f64)> = Vec::with_capacity(rerank_count);
+        for i in 0..rerank_count {
+            if Instant::now() >= deadline {
+                // Partial scores would order this segment
+                // against candidates that were never scored.
+                // Keep the original dictionary order and let
+                // subsequent segments fall through the
+                // top-of-loop deadline check.
+                log::debug!(
+                    "LLM rerank budget spent mid-segment '{}' — keeping original order",
+                    reading,
+                );
+                return None;
+            }
+            let (surface, user) = &candidates[i];
+            let llm_score = Self::rerank_llm_score(reading, surface, || {
+                llm.score_with_context(context, surface)
+            });
+            // A mid-loop score() that armed the cooldown
+            // means every remaining candidate for this
+            // segment would return the neutral fallback,
+            // ranking real scores against a placeholder.
+            // Discard the partial and let the segment fall
+            // through to dictionary order.
+            if !llm.is_scorer_available() {
+                log::debug!(
+                    "LLM rerank aborted mid-segment '{}' — scorer entered cooldown, keeping dictionary order",
+                    reading,
+                );
+                return None;
+            }
+            let rank_base = 1.0 - (i as f64 / rerank_count as f64) * RERANK_RANK_DECAY;
+            let kana_keep = if i == 0 && seg.kana_is_dict_top && surface == reading {
+                KANA_TOP_KEEP_BONUS
+            } else {
+                0.0
+            };
+            let combined = rank_base * RERANK_RANK_WEIGHT
+                + llm_score * RERANK_LLM_WEIGHT
+                + user * USER_LEARNING_WEIGHT
+                + kana_keep;
+            top_with_scores.push((i, combined));
+        }
+        top_with_scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut reranked: Vec<String> = top_with_scores
+            .iter()
+            .map(|(idx, _)| candidates[*idx].0.clone())
+            .collect();
+        reranked.extend(candidates[rerank_count..].iter().map(|(s, _)| s.clone()));
+
+        log::debug!("LLM rerank segment '{}': top='{}'", reading, reranked[0]);
+        Some(reranked)
+    }
+
+    /// Hand a finished background pass to `apply_llm_rerank`, unless a newer
+    /// pass has started since. A panicked pass clears `rerank_inflight` so
+    /// the frontend stops polling for it.
+    fn store_rerank_result(
+        result: std::thread::Result<LlmRerankResult>,
+        result_slot: &Mutex<Option<(u64, LlmRerankResult)>>,
+        inflight: &AtomicBool,
+        generation: &AtomicU64,
+        my_gen: u64,
+    ) {
+        // Gate slot-store and panic-recovery on the pass still being
+        // current. Without this check, an old worker that outlived its
+        // trigger could either (a) overwrite a newer pass's result in
+        // the slot (later discarded by the alignment guard, leaving
+        // `rerank_inflight` latched at true), or (b) clear
+        // `rerank_inflight` on panic while a newer pass is still
+        // running — the frontend then stops polling and misses the
+        // valid result.
+        let current_gen = generation.load(Ordering::Acquire);
+        if current_gen != my_gen {
+            log::debug!(
+                "LLM rerank pass {} superseded by {} — dropping result",
+                my_gen,
+                current_gen,
+            );
+            return;
+        }
+        match result {
+            Ok(reranked) => {
+                let mut slot = result_slot.lock_recover();
+                // Re-check under the slot lock: a trigger could have fired
+                // between the load above and here. Tagging the result with
+                // `my_gen` lets `apply_llm_rerank` drop it silently if it
+                // has been superseded before the frontend picks it up.
+                if generation.load(Ordering::Acquire) == my_gen {
+                    *slot = Some((my_gen, reranked));
+                    log::info!("LLM background reranking complete");
+                } else {
+                    log::debug!(
+                        "LLM rerank pass {} superseded before store — dropping result",
+                        my_gen,
+                    );
+                }
+            }
+            Err(_) => {
+                log::warn!("LLM background reranking panicked, discarding results");
+                // Without this, `rerank_inflight` stays true until the
+                // next conversion overwrites it, so the current pass's
+                // poll-refresh loop burns ~2 s waiting for a result the
+                // panicked thread will never produce.
+                //
+                // Generation guard: only clear the inflight flag while
+                // we are still the current pass. The current-gen check
+                // above gates the whole arm, but a `trigger_llm_rerank`
+                // firing between that load and this store can still
+                // race. Re-load under the slot lock (mirror of the Ok
+                // arm) so a newer pass's inflight stays true (Fable-5
+                // review D-group #14 residue).
+                let slot = result_slot.lock_recover();
+                if generation.load(Ordering::Acquire) == my_gen {
+                    inflight.store(false, Ordering::Relaxed);
+                } else {
+                    log::debug!(
+                        "LLM rerank pass {} panicked but superseded before clear — leaving inflight alone",
+                        my_gen,
+                    );
+                }
+                drop(slot);
+            }
+        }
     }
 
     /// Apply LLM reranking results if available.
@@ -1739,13 +1831,13 @@ impl ConversionEngine {
     /// Compute effective score combining dictionary frequency, user learning,
     /// and surface-form adjustments.
     fn effective_score_with(user_scorer: &UserScorer, reading: &str, entry: &DictionaryEntry) -> f64 {
-        let freq_norm = (entry.frequency as f64) / 10000.0;
+        let freq_norm = (entry.frequency as f64) / FREQUENCY_SCALE;
         let user = user_scorer.score(reading, &entry.surface);
 
         // Surface-form adjustments to correct IPADIC frequency biases
         let surface_adj = Self::surface_adjustment(reading, &entry.surface, entry.pos);
 
-        freq_norm + user * 2.0 + surface_adj
+        freq_norm + user * USER_SCORE_WEIGHT + surface_adj
     }
 
     /// Adjustment based on surface form characteristics.
@@ -1756,7 +1848,7 @@ impl ConversionEngine {
         let all_katakana = !surface.is_empty()
             && surface.chars().all(|c| is_katakana(c) || c == 'ー');
         if all_katakana && surface != reading {
-            return -0.3;
+            return KATAKANA_ONLY_PENALTY;
         }
 
         // If surface exactly matches reading (kana-only), give a small boost
@@ -1773,10 +1865,16 @@ impl ConversionEngine {
                     // 空に 5000) by +0.2, sending 「そらに」→「そらに」
                     // instead of 「空に」. 3+ char readings are almost
                     // always compound merges, never lone particles.
-                    if reading.chars().count() <= 2 { 0.2 } else { 0.0 }
+                    if reading.chars().count() <= LONE_FUNCTION_WORD_MAX_CHARS {
+                        KANA_FUNCTION_WORD_BONUS
+                    } else {
+                        0.0
+                    }
                 }
-                PartOfSpeech::Verb | PartOfSpeech::Adjective | PartOfSpeech::Adverb => 0.15,
-                PartOfSpeech::Noun => 0.1,  // pronouns are Noun
+                PartOfSpeech::Verb | PartOfSpeech::Adjective | PartOfSpeech::Adverb => {
+                    KANA_PREDICATE_BONUS
+                }
+                PartOfSpeech::Noun => KANA_NOUN_BONUS, // pronouns are Noun
                 _ => 0.0,
             };
         }
@@ -1834,88 +1932,8 @@ impl ConversionEngine {
         let mut chosen_idx = heuristic_best;
         if heuristic_best != 0 {
             // Try LLM scoring on the top 2 candidates for final decision.
-            // Both calls must produce a real signal — the LlmScorer
-            // is_available contract flips false the moment a request
-            // fails, and comparing a real score against the neutral 0.5
-            // fallback would let one transient HTTP error tip the
-            // segmentation choice arbitrarily (Devin PR #6 7th round #2).
-            if let Ok(llm) = self.shared.llm.try_lock() {
-                // Total wall-clock budget for the two blocking HTTP
-                // scoring calls. `http_scorer::SCORE_GLOBAL_TIMEOUT`
-                // caps each individual request at 1.5 s, so before
-                // this deadline the tiebreak could stack up to ~3 s on
-                // Space when llama-server was warm-but-slow (cold KV,
-                // GPU driver swap) — Space blocks the frontend main
-                // loop (bug [3] in Fable-5 review 2026-08-31). 250 ms
-                // keeps the happy path (~50–100 ms per call) intact
-                // while dropping the pathological case to at most one
-                // stalled call plus a skip, not two stalled calls.
-                //
-                // This is a soft cap (Devin PR #7 [D4]): the per-call
-                // 1.5 s HTTP ceiling still applies to any request
-                // already in flight when the budget elapses, so the
-                // absolute worst case is ~1.5 s in the frontend key
-                // path (one stalled call, then skip). A hard cap
-                // requires plumbing the deadline into HttpLlamaScorer,
-                // which needs a trait signature change we defer here.
-                let deadline = Instant::now() + Duration::from_millis(250);
-                // Acquire two real scores or nothing — a partial reading
-                // would compare a real logprob against the neutral 0.5
-                // fallback and pick the wrong segmentation from a
-                // transient HTTP hiccup. Collapsed into a single closure
-                // so the acquire-score-check-score-check flow reads as
-                // a linear pipeline (Fable-5 bug_005).
-                let scores = (|| {
-                    // Guard against a caller that entered the tiebreak
-                    // late (e.g. a slow lock acquisition), so we skip
-                    // before ever sending the first request when there
-                    // is already no budget left (Devin PR #7 [D4]).
-                    if !llm.is_scorer_available() || Instant::now() >= deadline {
-                        return None;
-                    }
-                    let base = Self::score_segmentation_llm(&alternatives[0], &llm);
-                    if !llm.is_scorer_available() {
-                        return None;
-                    }
-                    // If the first call already blew the budget, fall
-                    // back to heuristic instead of stacking a second
-                    // blocking call on top (bug [3]).
-                    if Instant::now() >= deadline {
-                        log::debug!(
-                            "Segmentation filter: tiebreak budget exhausted after first call; \
-                             using heuristic best"
-                        );
-                        return None;
-                    }
-                    let best =
-                        Self::score_segmentation_llm(&alternatives[heuristic_best], &llm);
-                    if !llm.is_scorer_available() {
-                        return None;
-                    }
-                    Some((base, best))
-                })();
-                if let Some((base_llm, best_llm)) = scores {
-                    log::debug!(
-                        "Segmentation filter LLM: base={:.3} '{}' vs best={:.3} '{}'",
-                        base_llm,
-                        Self::compose_top_candidates(&alternatives[0]),
-                        best_llm,
-                        Self::compose_top_candidates(&alternatives[heuristic_best]),
-                    );
-                    // Use LLM result only if it strongly disagrees
-                    // (base scores much higher)
-                    if base_llm > best_llm + 0.15 {
-                        log::info!(
-                            "Segmentation filter: LLM overrode heuristic, keeping base"
-                        );
-                        chosen_idx = 0;
-                    }
-                } else {
-                    log::debug!(
-                        "Segmentation filter: scorer unavailable at some step; \
-                         dropping LLM tiebreak"
-                    );
-                }
+            if self.llm_prefers_base(&alternatives, heuristic_best) {
+                chosen_idx = 0;
             }
             if chosen_idx != 0 {
                 log::info!(
@@ -1944,6 +1962,96 @@ impl ConversionEngine {
             .nth(chosen_idx)
             .expect("chosen_idx is always a valid alternatives position");
         (chosen, heuristic_only)
+    }
+
+    /// LLM tiebreak between the DP's own segmentation (`alternatives[0]`)
+    /// and the heuristic's pick. True only when the LLM scores the DP's
+    /// layout clearly higher. Both calls must produce a real signal — the
+    /// LlmScorer is_available contract flips false the moment a request
+    /// fails, and comparing a real score against the neutral 0.5 fallback
+    /// would let one transient HTTP error tip the segmentation choice
+    /// arbitrarily (Devin PR #6 7th round #2). Skipped (false) when the
+    /// LLM lock is busy.
+    fn llm_prefers_base(&self, alternatives: &[Vec<Segment>], heuristic_best: usize) -> bool {
+        if let Ok(llm) = self.shared.llm.try_lock() {
+            // Total wall-clock budget for the two blocking HTTP
+            // scoring calls. `http_scorer::SCORE_GLOBAL_TIMEOUT`
+            // caps each individual request at 1.5 s, so before
+            // this deadline the tiebreak could stack up to ~3 s on
+            // Space when llama-server was warm-but-slow (cold KV,
+            // GPU driver swap) — Space blocks the frontend main
+            // loop (bug [3] in Fable-5 review 2026-08-31). 250 ms
+            // keeps the happy path (~50–100 ms per call) intact
+            // while dropping the pathological case to at most one
+            // stalled call plus a skip, not two stalled calls.
+            //
+            // This is a soft cap (Devin PR #7 [D4]): the per-call
+            // 1.5 s HTTP ceiling still applies to any request
+            // already in flight when the budget elapses, so the
+            // absolute worst case is ~1.5 s in the frontend key
+            // path (one stalled call, then skip). A hard cap
+            // requires plumbing the deadline into HttpLlamaScorer,
+            // which needs a trait signature change we defer here.
+            let deadline = Instant::now() + SEGMENTATION_TIEBREAK_BUDGET;
+            // Acquire two real scores or nothing — a partial reading
+            // would compare a real logprob against the neutral 0.5
+            // fallback and pick the wrong segmentation from a
+            // transient HTTP hiccup. Collapsed into a single closure
+            // so the acquire-score-check-score-check flow reads as
+            // a linear pipeline (Fable-5 bug_005).
+            let scores = (|| {
+                // Guard against a caller that entered the tiebreak
+                // late (e.g. a slow lock acquisition), so we skip
+                // before ever sending the first request when there
+                // is already no budget left (Devin PR #7 [D4]).
+                if !llm.is_scorer_available() || Instant::now() >= deadline {
+                    return None;
+                }
+                let base = Self::score_segmentation_llm(&alternatives[0], &llm);
+                if !llm.is_scorer_available() {
+                    return None;
+                }
+                // If the first call already blew the budget, fall
+                // back to heuristic instead of stacking a second
+                // blocking call on top (bug [3]).
+                if Instant::now() >= deadline {
+                    log::debug!(
+                        "Segmentation filter: tiebreak budget exhausted after first call; \
+                         using heuristic best"
+                    );
+                    return None;
+                }
+                let best =
+                    Self::score_segmentation_llm(&alternatives[heuristic_best], &llm);
+                if !llm.is_scorer_available() {
+                    return None;
+                }
+                Some((base, best))
+            })();
+            if let Some((base_llm, best_llm)) = scores {
+                log::debug!(
+                    "Segmentation filter LLM: base={:.3} '{}' vs best={:.3} '{}'",
+                    base_llm,
+                    Self::compose_top_candidates(&alternatives[0]),
+                    best_llm,
+                    Self::compose_top_candidates(&alternatives[heuristic_best]),
+                );
+                // Use LLM result only if it strongly disagrees
+                // (base scores much higher)
+                if base_llm > best_llm + SEGMENTATION_LLM_OVERRIDE_MARGIN {
+                    log::info!(
+                        "Segmentation filter: LLM overrode heuristic, keeping base"
+                    );
+                    return true;
+                }
+            } else {
+                log::debug!(
+                    "Segmentation filter: scorer unavailable at some step; \
+                     dropping LLM tiebreak"
+                );
+            }
+        }
+        false
     }
 
     /// Generate alternative segmentations by merging adjacent segment pairs.
@@ -2097,7 +2205,7 @@ impl ConversionEngine {
 
         for seg in segments {
             let top = seg.candidates.first();
-            let top_freq = top.map(|c| c.frequency as f64).unwrap_or(100.0);
+            let top_freq = top.map(|c| c.frequency as f64).unwrap_or(UNKNOWN_SEGMENT_FREQUENCY);
 
             // Weighted frequency: longer segments contribute more (reward compound recognition)
             let weight = seg.len as f64 / total_chars as f64;
@@ -2109,22 +2217,20 @@ impl ConversionEngine {
                     .map(|c| matches!(c.pos, PartOfSpeech::Particle | PartOfSpeech::Auxiliary))
                     .unwrap_or(false);
                 if !is_particle {
-                    score -= 1.0;
+                    score -= FRAGMENT_PENALTY;
                 }
             }
 
-            // POS-bigram penalty using the dictionary CONN table. Scaled by 0.3
-            // so a worst-case transition (~8.0) costs ~2.4 — comparable to a
-            // weighted-frequency term but never dominates it.
+            // POS-bigram penalty using the dictionary CONN table.
             if let Some(top) = top {
                 let conn = connection_cost(prev_pos, top.pos);
-                score -= conn * 0.3;
+                score -= conn * CONNECTION_COST_WEIGHT;
                 prev_pos = Some(top.pos);
             }
         }
 
         // Bonus for fewer segments (prefer cohesive segmentation)
-        score -= segments.len() as f64 * 0.5;
+        score -= segments.len() as f64 * PER_SEGMENT_PENALTY;
 
         score
     }
@@ -3204,9 +3310,9 @@ mod tests {
         }
         assert_eq!(engine.preedit(), "てすと");
 
-        // F9 → start_kana_conversion(4) = full-width romaji
-        let state = engine.start_kana_conversion(4);
-        assert!(state.is_some(), "start_kana_conversion(4) returned None");
+        // F9 = full-width romaji
+        let state = engine.start_kana_conversion(KanaForm::FullwidthRomaji);
+        assert!(state.is_some(), "start_kana_conversion(FullwidthRomaji) returned None");
         let state = state.unwrap();
         let composed = state.composed_text();
         assert_eq!(composed, "ｔｅｓｕｔｏ", "F9 should produce full-width romaji, got: {}", composed);
@@ -3220,9 +3326,9 @@ mod tests {
         }
         assert_eq!(engine.preedit(), "てすと");
 
-        // F10 → start_kana_conversion(3) = half-width romaji
-        let state = engine.start_kana_conversion(3);
-        assert!(state.is_some(), "start_kana_conversion(3) returned None");
+        // F10 = half-width romaji
+        let state = engine.start_kana_conversion(KanaForm::Romaji);
+        assert!(state.is_some(), "start_kana_conversion(Romaji) returned None");
         let state = state.unwrap();
         let composed = state.composed_text();
         assert_eq!(composed, "tesuto", "F10 should produce half-width romaji, got: {}", composed);
@@ -3234,7 +3340,7 @@ mod tests {
     /// "ｖｉ"/"vi" instead of "ｖｉｍ"/"vim".
     #[test]
     fn f_key_preserves_pending_romaji_buffer() {
-        for (form, expected) in [(3, "vim"), (4, "ｖｉｍ")] {
+        for (form, expected) in [(KanaForm::Romaji, "vim"), (KanaForm::FullwidthRomaji, "ｖｉｍ")] {
             let mut engine = ConversionEngine::new();
             for ch in "vim".chars() {
                 engine.process_key(ch);
@@ -3245,7 +3351,7 @@ mod tests {
             assert_eq!(
                 state.composed_text(),
                 expected,
-                "F-key form {form} lost pending 'm'",
+                "F-key form {form:?} lost pending 'm'",
             );
         }
     }
@@ -3265,7 +3371,7 @@ mod tests {
             engine.process_key(ch);
         }
         engine
-            .start_kana_conversion(1)
+            .start_kana_conversion(KanaForm::Katakana)
             .expect("start_kana_conversion returned None");
         engine
             .commit_conversion()
@@ -3323,7 +3429,7 @@ mod tests {
             .expect("commit_conversion returned None");
         engine.process_key('a');
         let state = engine
-            .start_kana_conversion(3)
+            .start_kana_conversion(KanaForm::Romaji)
             .expect("start_kana_conversion returned None");
         assert_eq!(
             state.composed_text(),
@@ -3338,7 +3444,11 @@ mod tests {
     /// non-kana chars through unchanged, so "vim" → "ゔぃm"/"ヴィm"/"ｳﾞィm".
     #[test]
     fn f_key_pending_buffer_flows_through_kana_forms() {
-        for (form, expected) in [(0, "ゔぃm"), (1, "ヴィm"), (2, "ｳﾞｨm")] {
+        for (form, expected) in [
+            (KanaForm::Hiragana, "ゔぃm"),
+            (KanaForm::Katakana, "ヴィm"),
+            (KanaForm::HalfwidthKatakana, "ｳﾞｨm"),
+        ] {
             let mut engine = ConversionEngine::new();
             for ch in "vim".chars() {
                 engine.process_key(ch);
@@ -3348,7 +3458,7 @@ mod tests {
             assert_eq!(
                 state.composed_text(),
                 expected,
-                "F-key form {form} composition wrong",
+                "F-key form {form:?} composition wrong",
             );
         }
     }
@@ -3358,7 +3468,7 @@ mod tests {
     /// or the kana→romaji derivation would flatten the case.
     #[test]
     fn f_key_preserves_uppercase() {
-        for (form, expected) in [(3, "VIM"), (4, "ＶＩＭ")] {
+        for (form, expected) in [(KanaForm::Romaji, "VIM"), (KanaForm::FullwidthRomaji, "ＶＩＭ")] {
             let mut engine = ConversionEngine::new();
             for ch in "VIM".chars() {
                 engine.process_key(ch);
@@ -3368,7 +3478,7 @@ mod tests {
             assert_eq!(
                 state.composed_text(),
                 expected,
-                "F-key form {form} did not preserve uppercase",
+                "F-key form {form:?} did not preserve uppercase",
             );
         }
     }
@@ -3382,7 +3492,7 @@ mod tests {
             engine.process_key(ch);
         }
         assert_eq!(engine.preedit(), "し");
-        let state = engine.start_kana_conversion(3)
+        let state = engine.start_kana_conversion(KanaForm::Romaji)
             .expect("start_kana_conversion returned None");
         assert_eq!(
             state.composed_text(),
@@ -3398,7 +3508,7 @@ mod tests {
         for ch in "Vim".chars() {
             engine.process_key(ch);
         }
-        let state = engine.start_kana_conversion(3)
+        let state = engine.start_kana_conversion(KanaForm::Romaji)
             .expect("start_kana_conversion returned None");
         assert_eq!(state.composed_text(), "Vim");
     }
@@ -3409,7 +3519,7 @@ mod tests {
     /// from the kana reading and append it as a new candidate.
     #[test]
     fn f_key_repeat_keeps_raw_input_romaji() {
-        for form in [3, 4] {
+        for form in [KanaForm::Romaji, KanaForm::FullwidthRomaji] {
             let mut engine = ConversionEngine::new();
             for ch in "shi".chars() {
                 engine.process_key(ch);
@@ -3421,20 +3531,17 @@ mod tests {
             let first_text = first.composed_text();
             let first_candidates = first.segments[0].candidates.clone();
             // Second press: convert_focused_to path.
-            let second = engine.convert_focused_to(match form {
-                3 => KanaForm::Romaji,
-                4 => KanaForm::FullwidthRomaji,
-                _ => unreachable!(),
-            }).expect("convert_focused_to returned None");
+            let second = engine.convert_focused_to(form)
+                .expect("convert_focused_to returned None");
             assert_eq!(
                 second.composed_text(), first_text,
                 "second F{} press changed the composed text",
-                if form == 3 { 10 } else { 9 },
+                if form == KanaForm::Romaji { 10 } else { 9 },
             );
             assert_eq!(
                 second.segments[0].candidates, first_candidates,
                 "second F{} press appended a spurious kana-derived candidate",
-                if form == 3 { 10 } else { 9 },
+                if form == KanaForm::Romaji { 10 } else { 9 },
             );
         }
     }
@@ -3455,7 +3562,7 @@ mod tests {
         // Retype 'i' — buffer has 'i', but raw_input stays None.
         engine.process_key('i');
         // Now F10 should fall back to kana-derived romaji (lowercase).
-        let state = engine.start_kana_conversion(3)
+        let state = engine.start_kana_conversion(KanaForm::Romaji)
             .expect("start_kana_conversion returned None");
         // The fallback path uses the kana + lowercase pending buffer.
         // Just verify it doesn't panic and returns something non-empty.

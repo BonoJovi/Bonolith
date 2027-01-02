@@ -168,6 +168,15 @@ impl LlmEngine {
 /// This will be replaced by real LLM perplexity scoring.
 pub struct MockScorer;
 
+/// `MockScorer` heuristics. Tests depend on these exact values.
+const MOCK_KANJI_RATIO_WEIGHT: f64 = 0.3;
+const MOCK_NATURAL_LENGTH_BONUS: f64 = 0.1;
+const MOCK_NATURAL_LENGTH: std::ops::RangeInclusive<usize> = 2..=10;
+const MOCK_SINGLE_CHAR_PENALTY: f64 = 0.1;
+const MOCK_HIRAGANA_ONLY_PENALTY: f64 = 0.15;
+const MOCK_HIRAGANA_ONLY_MIN_LEN: usize = 3;
+const MOCK_LONE_KANA_PENALTY: f64 = 0.1;
+
 impl LlmScorer for MockScorer {
     fn score(&self, _context: &str, candidate: &str) -> f64 {
         let chars: Vec<char> = candidate.chars().collect();
@@ -175,30 +184,30 @@ impl LlmScorer for MockScorer {
             return 0.0;
         }
 
-        let mut score: f64 = 0.5; // baseline
+        let mut score: f64 = NEUTRAL_SCORE; // baseline
 
         // Kanji ratio bonus: more kanji = more specific = better
         let kanji_count = chars.iter().filter(|c| is_kanji(**c)).count();
         let kanji_ratio = kanji_count as f64 / chars.len() as f64;
-        score += kanji_ratio * 0.3;
+        score += kanji_ratio * MOCK_KANJI_RATIO_WEIGHT;
 
         // Length bonus: prefer reasonable length (2-10 chars)
         let len = chars.len();
-        if len >= 2 && len <= 10 {
-            score += 0.1;
+        if MOCK_NATURAL_LENGTH.contains(&len) {
+            score += MOCK_NATURAL_LENGTH_BONUS;
         } else if len == 1 {
-            score -= 0.1;
+            score -= MOCK_SINGLE_CHAR_PENALTY;
         }
 
         // Hiragana-only penalty for multi-char (likely unconverted)
         let all_hiragana = chars.iter().all(|c| is_hiragana(*c));
-        if all_hiragana && len > 2 {
-            score -= 0.15;
+        if all_hiragana && len >= MOCK_HIRAGANA_ONLY_MIN_LEN {
+            score -= MOCK_HIRAGANA_ONLY_PENALTY;
         }
 
         // Particle-only: very low score (not a useful conversion)
         if len == 1 && is_hiragana(chars[0]) {
-            score -= 0.1;
+            score -= MOCK_LONE_KANA_PENALTY;
         }
 
         score.clamp(0.0, 1.0)

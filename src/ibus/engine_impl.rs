@@ -21,6 +21,35 @@ use super::config::{CompiledToggleKey, BonolithConfig};
 use super::factory::ForceEnable;
 use super::keymap::*;
 
+// ── IBus protocol values ────────────────────────────────────────────────────
+
+/// `UpdatePreeditText` mode (IBusPreeditFocusMode): CLEAR drops the preedit
+/// on focus loss, COMMIT lets IBus commit it into the client.
+const PREEDIT_CLEAR: u32 = 0;
+const PREEDIT_COMMIT: u32 = 1;
+/// IBusAttribute type and underline styles.
+const ATTR_TYPE_UNDERLINE: u32 = 1;
+const UNDERLINE_SINGLE: u32 = 1;
+const UNDERLINE_DOUBLE: u32 = 2;
+/// IBusPropType of a plain menu item.
+const PROP_TYPE_NORMAL: u32 = 0;
+/// Candidates shown per page of the lookup table, and its orientation
+/// (0 = horizontal, 1 = vertical).
+const LOOKUP_TABLE_PAGE_SIZE: u32 = 9;
+const LOOKUP_TABLE_VERTICAL: i32 = 1;
+
+/// Property-menu keys, shared by `register_menu` and `property_activate`.
+const PROP_EXPORT: &str = "bonolith-export";
+const PROP_IMPORT: &str = "bonolith-import";
+const PROP_REGISTER_WORD: &str = "bonolith-register-word";
+const PROP_MANAGE_DICT: &str = "bonolith-manage-dict";
+const PROP_CLEAR_LEARNING: &str = "bonolith-clear-learning";
+
+/// zenity's exit code when its `--timeout` expires (treated as Cancel).
+const ZENITY_EXIT_TIMEOUT: i32 = 5;
+/// Longest stderr line quoted in a dialog failure message.
+const DIALOG_ERROR_DETAIL_MAX_CHARS: usize = 300;
+
 /// Path of the GTK register / edit dialog installed by `scripts/install.sh`.
 const WORD_REGISTER_SCRIPT: &str = "/usr/share/bonolith/scripts/bonolith_word_register.py";
 
@@ -61,7 +90,7 @@ fn run_dialog<S: AsRef<std::ffi::OsStr>>(program: &str, args: &[S]) -> DialogOut
     match out.status.code() {
         Some(0) => DialogOutcome::Accepted(String::from_utf8_lossy(&out.stdout).trim().to_string()),
         Some(1) if !is_display_error(&stderr) => DialogOutcome::Cancelled,
-        Some(5) if is_zenity => DialogOutcome::Cancelled,
+        Some(ZENITY_EXIT_TIMEOUT) if is_zenity => DialogOutcome::Cancelled,
         code => {
             let message = dialog_failure_message(program, code, &stderr);
             report_dialog_failure(&message, !is_zenity);
@@ -97,7 +126,7 @@ fn dialog_failure_message(program: &str, code: Option<i32>, stderr: &str) -> Str
         .find(|l| !l.is_empty())
         .unwrap_or("")
         .chars()
-        .take(300)
+        .take(DIALOG_ERROR_DETAIL_MAX_CHARS)
         .collect();
     if detail.is_empty() {
         format!("ダイアログ ({}) の起動に失敗しました（{}）。", program, status)
@@ -247,6 +276,96 @@ impl BonolithEngine {
         }
     }
 
+    /// Whether to consume a key release. Consume all key releases whose
+    /// press we consumed: leaking a release for a key whose press we
+    /// consumed (Space, arrows, Enter, F6–F10) lets some XIM/IBus clients
+    /// reconstruct a phantom press+release pair from the orphan release.
+    fn consume_release(&self, keyval: u32) -> bool {
+        // Fold A-Z → a-z on lookup so a Shift+letter binding that
+        // recorded the uppercase keysym on press still matches when
+        // the user releases Shift before the letter (bug [28]).
+        let owed = self
+            .pending_release
+            .lock_recover()
+            .take_release(keyval);
+        if owed {
+            return true;
+        }
+        // No blanket "enabled → eat every release" any more: eating
+        // the release of a press we passed through (Backspace with an
+        // empty preedit, then a letter typed before letting go) makes
+        // Wayland clients auto-repeat the key forever. Every consumed
+        // press is recorded in `pending_release`, so only those
+        // releases are eaten.
+        // Post-disable grace window: any key whose press we consumed
+        // while enabled=true can have its release arrive AFTER a
+        // Muhenkan / toggle-off flipped enabled=false. Consuming it
+        // here prevents XIM clients from synthesising a phantom press
+        // for the still-held key (Fable-5 D-group #13 residue).
+        //
+        // Kept short (80 ms) so a fast typist hitting Muhenkan and
+        // then a letter within the same fingering doesn't have the
+        // fresh letter's release swallowed — 500 ms was wide enough
+        // to eat 2-3 keystrokes at 5 chars/sec, producing phantom
+        // held-key state in XIM/state-tracking clients (games,
+        // browser keyup handlers). Real held-key releases arrive
+        // within one input cycle (< 20 ms), so 80 ms leaves a
+        // comfortable margin on slow systems without exposing the
+        // over-consumption tail (Fable-5 bug_001).
+        const DISABLE_GRACE_MS: u128 = 80;
+        let recently_disabled = self
+            .disabled_at
+            .lock_recover()
+            .map_or(false, |t| t.elapsed().as_millis() < DISABLE_GRACE_MS);
+        recently_disabled
+    }
+
+    /// Cancel any input and switch 日本語 off, opening the post-disable
+    /// release grace window.
+    async fn turn_off(&self, emitter: &SignalEmitter<'_>) {
+        let _ = self.cancel_input(emitter).await;
+        *self.enabled.lock_recover() = false;
+        self.mark_disabled();
+    }
+
+    /// Absolute IME on/off via the Japanese-keyboard 変換 / 無変換 keys.
+    /// Unlike the toggle key, these set a *known* state regardless of the
+    /// current one — handy on a physical JP keyboard. (The word-register
+    /// dialog no longer relies on this; it uses the org.bonolith.Control
+    /// session-bus surface instead.) The caller skips this if the user
+    /// explicitly bound these as toggle keys.
+    async fn set_enabled_by_key(&self, emitter: &SignalEmitter<'_>, keyval: u32) {
+        if keyval == IBUS_KEY_HENKAN_MODE {
+            *self.enabled.lock_recover() = true;
+            info!("Bonolith: Henkan → enabled=true (absolute ON)");
+        } else {
+            self.turn_off(emitter).await;
+            info!("Bonolith: Muhenkan → enabled=false (absolute OFF)");
+        }
+        // Record so the matching release is consumed even though enabled
+        // may just have flipped to false.
+        self.note_press(keyval, true);
+    }
+
+    /// Flip 日本語 on/off for the configured toggle key.
+    async fn toggle_enabled(&self, emitter: &SignalEmitter<'_>, keyval: u32) {
+        let was_enabled = *self.enabled.lock_recover();
+        if was_enabled {
+            self.turn_off(emitter).await;
+        } else {
+            *self.enabled.lock_recover() = true;
+        }
+        let now = *self.enabled.lock_recover();
+        info!("Bonolith: Toggle → enabled={}", now);
+        // The toggle-off press leaves us with enabled=false; without
+        // this the matching release would slip through the release-
+        // consume gate and let XIM clients synthesise a phantom press
+        // for the toggle key (e.g. a raw ` on grave-based bindings).
+        // Unshift-fold so Shift+letter toggles (bug [11]) survive
+        // Shift-first release order — bug [28].
+        self.note_press(keyval, true);
+    }
+
     /// Mark the moment we transitioned to enabled=false so any release
     /// arriving in the next `DISABLE_GRACE_MS` window is consumed even if
     /// its press-side keyval was not pre-registered (Fable-5 D-group #13
@@ -330,15 +449,14 @@ fn ibus_property(
     )))
 }
 
-/// Build an IBusAttribute: ("IBusAttribute", {attachments}, type, value, start, end)
-/// type: 1=underline, 2=foreground, 3=background
-/// underline values: 0=none, 1=single, 2=double, 3=low
-fn ibus_attribute(attr_type: u32, value: u32, start: u32, end: u32) -> zvariant::Value<'static> {
+/// Build an underline IBusAttribute over chars `start..end`:
+/// ("IBusAttribute", {attachments}, type, value, start, end)
+fn ibus_underline(style: u32, start: u32, end: u32) -> zvariant::Value<'static> {
     zvariant::Value::new(zvariant::Structure::from((
         "IBusAttribute",
         ibus_attachments(),
-        attr_type,
-        value,
+        ATTR_TYPE_UNDERLINE,
+        style,
         start,
         end,
     )))
@@ -360,11 +478,11 @@ fn ibus_text_with_segments(text: &str, ranges: &[(usize, usize)], focus: usize) 
     let mut attrs = Vec::new();
 
     // Single underline for entire text
-    attrs.push(ibus_attribute(1, 1, 0, total_chars));
+    attrs.push(ibus_underline(UNDERLINE_SINGLE, 0, total_chars));
 
     // Double underline for focused segment
     if let Some(&(start, end)) = ranges.get(focus) {
-        attrs.push(ibus_attribute(1, 2, start as u32, end as u32));
+        attrs.push(ibus_underline(UNDERLINE_DOUBLE, start as u32, end as u32));
     }
 
     ibus_text_with_attrs(text, attrs)
@@ -384,11 +502,11 @@ fn ibus_lookup_table(candidates: &[String], selected: usize) -> zvariant::Value<
     zvariant::Value::new(zvariant::Structure::from((
         "IBusLookupTable",
         ibus_attachments(),
-        9u32,                    // page_size
+        LOOKUP_TABLE_PAGE_SIZE,  // page_size
         selected as u32,         // cursor_pos
         true,                    // cursor_visible
         true,                    // round
-        1i32,                    // orientation: 0=horizontal, 1=vertical
+        LOOKUP_TABLE_VERTICAL,   // orientation
         candidate_values,        // candidates
         labels,                  // labels
     )))
@@ -418,46 +536,7 @@ impl BonolithEngine {
         // first: any key whose press we consumed must have its release
         // consumed too, regardless of the current enabled state.
         if is_release(state) {
-            // Fold A-Z → a-z on lookup so a Shift+letter binding that
-            // recorded the uppercase keysym on press still matches when
-            // the user releases Shift before the letter (bug [28]).
-            let owed = self
-                .pending_release
-                .lock_recover()
-                .take_release(keyval);
-            if owed {
-                return Ok(true);
-            }
-            // No blanket "enabled → eat every release" any more: eating
-            // the release of a press we passed through (Backspace with an
-            // empty preedit, then a letter typed before letting go) makes
-            // Wayland clients auto-repeat the key forever. Every consumed
-            // press is recorded in `pending_release`, so only those
-            // releases are eaten.
-            // Post-disable grace window: any key whose press we consumed
-            // while enabled=true can have its release arrive AFTER a
-            // Muhenkan / toggle-off flipped enabled=false. Consuming it
-            // here prevents XIM clients from synthesising a phantom press
-            // for the still-held key (Fable-5 D-group #13 residue).
-            //
-            // Kept short (80 ms) so a fast typist hitting Muhenkan and
-            // then a letter within the same fingering doesn't have the
-            // fresh letter's release swallowed — 500 ms was wide enough
-            // to eat 2-3 keystrokes at 5 chars/sec, producing phantom
-            // held-key state in XIM/state-tracking clients (games,
-            // browser keyup handlers). Real held-key releases arrive
-            // within one input cycle (< 20 ms), so 80 ms leaves a
-            // comfortable margin on slow systems without exposing the
-            // over-consumption tail (Fable-5 bug_001).
-            const DISABLE_GRACE_MS: u128 = 80;
-            let recently_disabled = self
-                .disabled_at
-                .lock_recover()
-                .map_or(false, |t| t.elapsed().as_millis() < DISABLE_GRACE_MS);
-            if recently_disabled {
-                return Ok(true);
-            }
-            return Ok(false);
+            return Ok(self.consume_release(keyval));
         }
 
         // If the word-register dialog opened a force-on window, adopt it now —
@@ -477,48 +556,17 @@ impl BonolithEngine {
         // dialog no longer relies on this; it uses the org.bonolith.Control
         // session-bus surface instead.) Skipped if the user explicitly bound
         // these as toggle keys.
-        if !has_modifier(state) && !self.is_toggle_key(keyval, state) {
-            if keyval == IBUS_KEY_HENKAN_MODE {
-                *self.enabled.lock_recover() = true;
-                info!("Bonolith: Henkan → enabled=true (absolute ON)");
-                self.note_press(keyval, true);
-                return Ok(true);
-            }
-            if keyval == IBUS_KEY_MUHENKAN {
-                let _ = self.cancel_input(&emitter).await;
-                *self.enabled.lock_recover() = false;
-                self.mark_disabled();
-                info!("Bonolith: Muhenkan → enabled=false (absolute OFF)");
-                // Record so the matching release is consumed even though
-                // enabled just flipped to false.
-                self.pending_release
-                    .lock_recover()
-                    .record_press(keyval, true);
-                return Ok(true);
-            }
+        if !has_modifier(state)
+            && !self.is_toggle_key(keyval, state)
+            && matches!(keyval, IBUS_KEY_HENKAN_MODE | IBUS_KEY_MUHENKAN)
+        {
+            self.set_enabled_by_key(&emitter, keyval).await;
+            return Ok(true);
         }
 
         // Toggle key check — must come before modifier pass-through
         if self.is_toggle_key(keyval, state) {
-            let was_enabled = *self.enabled.lock_recover();
-            if was_enabled {
-                let _ = self.cancel_input(&emitter).await;
-                *self.enabled.lock_recover() = false;
-                self.mark_disabled();
-            } else {
-                *self.enabled.lock_recover() = true;
-            }
-            let now = *self.enabled.lock_recover();
-            info!("Bonolith: Toggle → enabled={}", now);
-            // The toggle-off press leaves us with enabled=false; without
-            // this the matching release would slip through the release-
-            // consume gate and let XIM clients synthesise a phantom press
-            // for the toggle key (e.g. a raw ` on grave-based bindings).
-            // Unshift-fold so Shift+letter toggles (bug [11]) survive
-            // Shift-first release order — bug [28].
-            self.pending_release
-                .lock_recover()
-                .record_press(keyval, true);
+            self.toggle_enabled(&emitter, keyval).await;
             return Ok(true);
         }
 
@@ -583,27 +631,27 @@ impl BonolithEngine {
     async fn property_activate(&self, prop_name: &str, _state: u32) {
         info!("Bonolith: PropertyActivate({})", prop_name);
         match prop_name {
-            "bonolith-export" => {
+            PROP_EXPORT => {
                 std::thread::spawn(|| {
                     Self::run_dict_export();
                 });
             }
-            "bonolith-import" => {
+            PROP_IMPORT => {
                 std::thread::spawn(|| {
                     Self::run_dict_import();
                 });
             }
-            "bonolith-register-word" => {
+            PROP_REGISTER_WORD => {
                 std::thread::spawn(|| {
                     Self::run_word_register();
                 });
             }
-            "bonolith-manage-dict" => {
+            PROP_MANAGE_DICT => {
                 std::thread::spawn(|| {
                     Self::run_manage_dict();
                 });
             }
-            "bonolith-clear-learning" => {
+            PROP_CLEAR_LEARNING => {
                 let shared = self.engine.lock_recover().shared_core();
                 std::thread::spawn(move || {
                     Self::run_clear_learning(shared);
@@ -680,9 +728,7 @@ impl BonolithEngine {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) {
         info!("Bonolith: Disable");
-        let _ = self.cancel_input(&emitter).await;
-        *self.enabled.lock_recover() = false;
-        self.mark_disabled();
+        self.turn_off(&emitter).await;
         // Same rationale as focus_out — a release we're owed may
         // never arrive across a disable, and letting stale entries
         // sit would eat the first matching press after re-enable
@@ -820,7 +866,7 @@ impl BonolithEngine {
                 ibus_text(""),
                 0,
                 false,
-                0,
+                PREEDIT_CLEAR,
             ).await {
                 warn!("Bonolith: preedit neutralise failed: {}", e);
             }
@@ -905,7 +951,7 @@ impl BonolithEngine {
             ibus_text_with_segments(&text, &ranges, focus),
             cursor,
             true,
-            1,
+            PREEDIT_COMMIT,
         ).await.map_err(dbus_failed)?;
 
         // Lookup table for the focused segment's candidates.
@@ -1012,7 +1058,7 @@ impl BonolithEngine {
             ibus_text(""),
             0,
             false,
-            0,
+            PREEDIT_CLEAR,
         ).await {
             warn!("Bonolith: cancel_input preedit neutralise failed: {}", e);
         }
@@ -1034,7 +1080,7 @@ impl BonolithEngine {
         let visible = !text.is_empty();
         // Preedit text must have an underline attribute for terminals to render it
         let preedit_text = if visible {
-            let attrs = vec![ibus_attribute(1, 1, 0, cursor)]; // single underline
+            let attrs = vec![ibus_underline(UNDERLINE_SINGLE, 0, cursor)];
             ibus_text_with_attrs(text, attrs)
         } else {
             ibus_text(text)
@@ -1044,7 +1090,7 @@ impl BonolithEngine {
         // silently lose focus-loss text with mode=0). Escape / Enter
         // paths pre-clear with mode=0 in apply_outcome to prevent
         // double-commit against our own commit_text.
-        Self::update_preedit_text(emitter, preedit_text, cursor, visible, 1).await
+        Self::update_preedit_text(emitter, preedit_text, cursor, visible, PREEDIT_COMMIT).await
             .map_err(dbus_failed)?;
         // Keep lookup and auxiliary explicitly cleared during romaji buildup
         // so no stale state accumulates in the client (Mozc parity).
@@ -1068,28 +1114,28 @@ impl BonolithEngine {
     ) -> zbus::fdo::Result<()> {
         // prop_type: 0=normal, 1=toggle, 2=radio, 3=separator, 4=menu
         let export_prop = ibus_property(
-            "bonolith-export", 0,
+            PROP_EXPORT, PROP_TYPE_NORMAL,
             "辞書エクスポート...", "",
             "辞書をJSONファイルにエクスポート",
         );
         let import_prop = ibus_property(
-            "bonolith-import", 0,
+            PROP_IMPORT, PROP_TYPE_NORMAL,
             "辞書インポート...", "",
             "JSONファイルから辞書をインポート",
         );
         let register_prop = ibus_property(
-            "bonolith-register-word", 0,
+            PROP_REGISTER_WORD, PROP_TYPE_NORMAL,
             "単語登録...", "",
             "ユーザー辞書に新しい単語を登録",
         );
         let manage_prop = ibus_property(
-            "bonolith-manage-dict", 0,
+            PROP_MANAGE_DICT, PROP_TYPE_NORMAL,
             "辞書管理...", "",
             "ユーザー辞書の編集・削除",
         );
 
         let clear_prop = ibus_property(
-            "bonolith-clear-learning", 0,
+            PROP_CLEAR_LEARNING, PROP_TYPE_NORMAL,
             "学習履歴をクリア...", "",
             "変換の学習履歴をすべて消去する",
         );
@@ -1286,7 +1332,7 @@ impl BonolithEngine {
             args.push(entry.surface.clone());
         }
 
-        let idx: usize = match run_dialog("zenity", &args) {
+        let selected_index: usize = match run_dialog("zenity", &args) {
             DialogOutcome::Accepted(stdout) => {
                 // zenity --list emits the selected value twice, pipe-joined
                 // ("3|3"), when the user double-clicks a row — the most
@@ -1304,7 +1350,7 @@ impl BonolithEngine {
         };
 
         // Step 2: Ask what to do with the selected entry
-        let selected = &user_entries[idx];
+        let selected = &user_entries[selected_index];
         let action = std::process::Command::new("zenity")
             .args([
                 "--list", "--radiolist",
@@ -1320,16 +1366,16 @@ impl BonolithEngine {
         // can re-fetch the LIVE user entries (a concurrent register /
         // delete may have shifted indices between showing the list and
         // confirming here — bug [17]).
-        let sel_reading = user_entries[idx].reading.clone();
-        let sel_surface = user_entries[idx].surface.clone();
+        let selected_reading = user_entries[selected_index].reading.clone();
+        let selected_surface = user_entries[selected_index].surface.clone();
         drop(user_entries);
 
         match action {
             Ok(out) if out.status.success() => {
                 let choice = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 match choice.as_str() {
-                    "編集" => Self::edit_user_entry(sel_reading, sel_surface),
-                    "削除" => Self::delete_user_entry(sel_reading, sel_surface),
+                    "編集" => Self::edit_user_entry(selected_reading, selected_surface),
+                    "削除" => Self::delete_user_entry(selected_reading, selected_surface),
                     _ => {}
                 }
             }
