@@ -387,6 +387,110 @@ pub struct Dictionary {
     sorted: bool,
 }
 
+/// Slots per DP position: one per part of speech.
+const POS_COUNT: usize = PartOfSpeech::COUNT;
+/// Cost of a DP slot that has not been reached.
+const DP_INF: f64 = 1e18;
+
+/// `back[i][pos]` = (start of the segment ending at `i` as `pos`, the POS
+/// slot it continued from).
+type DpBackPointers = Vec<[Option<(usize, usize)>; POS_COUNT]>;
+
+/// Per-prefix data for one DP position (see `Dictionary::dp_prefix_infos`).
+struct DpPrefixInfo {
+    len: usize,
+    best_freq_by_pos: [u32; POS_COUNT],
+    boost: f64,
+    sahen_suru: bool,
+}
+
+/// What the DP knows about the segment before the one being scored.
+struct DpPrevious {
+    /// `None` at the start of the sentence.
+    pos: Option<PartOfSpeech>,
+    /// An Adjective segment ending in く is the 連用形 (鈍く / 細く).
+    is_adj_renyou: bool,
+    /// A Particle segment ending in の is 連体化 の (or ending in it).
+    is_no: bool,
+    /// A Verb segment ending in a う段 kana (base form) or た/だ (past) is in
+    /// 連体形 position and can modify a noun.
+    is_verb_rentai: bool,
+}
+
+impl DpPrevious {
+    fn sentence_start() -> Self {
+        Self { pos: None, is_adj_renyou: false, is_no: false, is_verb_rentai: false }
+    }
+
+    fn new(pos: PartOfSpeech, last_char: char) -> Self {
+        Self {
+            pos: Some(pos),
+            is_adj_renyou: pos == PartOfSpeech::Adjective && last_char == 'く',
+            is_no: pos == PartOfSpeech::Particle && last_char == 'の',
+            is_verb_rentai: pos == PartOfSpeech::Verb
+                && (VERB_BASE_KANA.contains(&last_char) || matches!(last_char, 'た' | 'だ')),
+        }
+    }
+
+    /// Connection cost from this segment to one of `cur_pos`, with the
+    /// grammatical exceptions the bigram table can't express.
+    fn connection_to(&self, cur_pos: PartOfSpeech, sahen_suru: bool) -> f64 {
+        if sahen_suru && cur_pos == PartOfSpeech::Verb && self.pos == Some(PartOfSpeech::Noun) {
+            NOUN_TO_SAHEN_SURU_CONN
+        } else if self.is_adj_renyou && cur_pos == PartOfSpeech::Noun {
+            ADJ_RENYOU_TO_NOUN_CONN
+        } else if self.is_no && cur_pos == PartOfSpeech::Noun {
+            NO_TO_NOUN_CONN
+        } else if self.is_verb_rentai && cur_pos == PartOfSpeech::Noun {
+            VERB_RENTAI_TO_NOUN_CONN
+        } else if self.pos == Some(PartOfSpeech::Prefix)
+            && !matches!(
+                cur_pos,
+                PartOfSpeech::Noun | PartOfSpeech::Suffix | PartOfSpeech::Prefix
+            )
+        {
+            PREFIX_TO_NON_NOUN_CONN
+        } else {
+            connection_cost(self.pos, cur_pos)
+        }
+    }
+}
+
+/// Walk the DP back-pointers from the cheapest final slot and return the
+/// segments as (start, end, POS the DP chose) in input order. A position
+/// with no back-pointer becomes a 1-char segment with no POS.
+fn dp_backtrack(
+    best_cost: &[[f64; POS_COUNT]],
+    back: &DpBackPointers,
+) -> Vec<(usize, usize, Option<PartOfSpeech>)> {
+    let n = best_cost.len() - 1;
+    // Pick the min-cost terminal slot at position n
+    let mut final_p = 0;
+    let mut final_cost = DP_INF;
+    for p in 0..POS_COUNT {
+        if best_cost[n][p] < final_cost {
+            final_cost = best_cost[n][p];
+            final_p = p;
+        }
+    }
+
+    let mut boundaries = Vec::new();
+    let mut cur_idx = n;
+    let mut cur_p = final_p;
+    while cur_idx > 0 {
+        if let Some((start, prev_p)) = back[cur_idx][cur_p] {
+            boundaries.push((start, cur_idx, Some(POS_BY_IDX[cur_p])));
+            cur_idx = start;
+            cur_p = prev_p;
+        } else {
+            boundaries.push((cur_idx - 1, cur_idx, None));
+            cur_idx -= 1;
+        }
+    }
+    boundaries.reverse();
+    boundaries
+}
+
 impl Dictionary {
     /// Create a new dictionary pre-loaded with the built-in word set.
     pub fn new() -> Self {
@@ -695,114 +799,35 @@ impl Dictionary {
         // with the last consumed segment having POS = pos_idx. This lets the
         // optimal path depend on (prev_pos, cur_pos) bigram transitions via
         // CONNECTION_COST.  back[i][pos_idx] = (start, prev_pos_idx at start).
-        const INF: f64 = 1e18;
-        const PC: usize = PartOfSpeech::COUNT;
-        let mut best_cost = vec![[INF; PC]; n + 1];
-        let mut back: Vec<[Option<(usize, usize)>; PC]> = vec![[None; PC]; n + 1];
+        let mut best_cost = vec![[DP_INF; POS_COUNT]; n + 1];
+        let mut back: DpBackPointers = vec![[None; POS_COUNT]; n + 1];
 
         // BOS sentinel: seed position 0 in the Other slot; the i==0 check
         // below skips connection_cost lookup so the slot identity doesn't matter.
         let bos_slot = PartOfSpeech::Other.idx();
         best_cost[0][bos_slot] = 0.0;
 
-        // Per-prefix data that depends on (i, len) only — hoisted out of
-        // the prev_p loop so boost_fn and the accompanying allocations
-        // run once per prefix instead of PC times.
-        struct PrefixInfo {
-            len: usize,
-            best_freq_by_pos: [u32; PC],
-            boost: f64,
-            sahen_suru: bool,
-        }
-
         for i in 0..n {
-            let is_bos = i == 0;
-            let remaining = &input[byte_offsets[i]..];
-            let prefixes = self.trie.common_prefix_search(remaining);
-            // Longest dictionary word starting here. A learning boost on a
-            // segment shorter than this would let a frequently-typed short word
-            // (e.g. けん→件) fragment a longer compound it is a prefix of
-            // (けんさく→検索 becoming 件＋柵). Suppress the boost in that case so
-            // user learning can reorder candidates but never break a longer
-            // dictionary word apart.
-            let max_prefix_len = prefixes.iter().map(|(l, _)| *l).max().unwrap_or(0);
+            let prefix_infos = self.dp_prefix_infos(input, &byte_offsets, i, &boost_fn);
 
-            let prefix_infos: Vec<PrefixInfo> = prefixes
-                .iter()
-                .map(|&(len, indices)| {
-                    // Group candidates by POS; take the max-frequency entry per POS
-                    // so each POS transition is scored on its strongest candidate.
-                    let mut best_freq_by_pos = [0u32; PC];
-                    for &idx in indices {
-                        let e = &self.entries[idx];
-                        let p = e.pos.idx();
-                        if e.frequency > best_freq_by_pos[p] {
-                            best_freq_by_pos[p] = e.frequency;
-                        }
-                    }
-
-                    let reading = &input[byte_offsets[i]..byte_offsets[i + len]];
-                    let boost = if len < max_prefix_len {
-                        0.0
-                    } else {
-                        let entries: Vec<&DictionaryEntry> = indices
-                            .iter()
-                            .map(|&idx| &self.entries[idx])
-                            .collect();
-                        boost_fn(reading, &entries)
-                    };
-                    let sahen_suru = is_sahen_suru_reading(reading);
-
-                    PrefixInfo { len, best_freq_by_pos, boost, sahen_suru }
-                })
-                .collect();
-
-            for prev_p in 0..PC {
+            for prev_p in 0..POS_COUNT {
                 let prev_cost = best_cost[i][prev_p];
-                if prev_cost >= INF {
+                if prev_cost >= DP_INF {
                     continue;
                 }
-                let prev_pos = if is_bos { None } else { Some(POS_BY_IDX[prev_p]) };
-                // An Adjective segment ending in く is the 連用形 (鈍く / 細く).
-                let prev_is_adj_renyou =
-                    prev_pos == Some(PartOfSpeech::Adjective) && chars[i - 1] == 'く';
-                // A Particle segment ending in の is 連体化 の (or ending in it).
-                let prev_is_no =
-                    prev_pos == Some(PartOfSpeech::Particle) && chars[i - 1] == 'の';
-                // A Verb segment ending in a う段 kana (base form) or た/だ
-                // (past) is in 連体形 position and can modify a noun.
-                let prev_is_verb_rentai = prev_pos == Some(PartOfSpeech::Verb)
-                    && (VERB_BASE_KANA.contains(&chars[i - 1])
-                        || matches!(chars[i - 1], 'た' | 'だ'));
+                let prev = if i == 0 {
+                    DpPrevious::sentence_start()
+                } else {
+                    DpPrevious::new(POS_BY_IDX[prev_p], chars[i - 1])
+                };
 
                 for info in &prefix_infos {
-                    for cur_p in 0..PC {
+                    for cur_p in 0..POS_COUNT {
                         let best_freq = info.best_freq_by_pos[cur_p];
                         if best_freq == 0 {
                             continue;
                         }
-                        let cur_pos = POS_BY_IDX[cur_p];
-                        let conn = if info.sahen_suru
-                            && cur_pos == PartOfSpeech::Verb
-                            && prev_pos == Some(PartOfSpeech::Noun)
-                        {
-                            NOUN_TO_SAHEN_SURU_CONN
-                        } else if prev_is_adj_renyou && cur_pos == PartOfSpeech::Noun {
-                            ADJ_RENYOU_TO_NOUN_CONN
-                        } else if prev_is_no && cur_pos == PartOfSpeech::Noun {
-                            NO_TO_NOUN_CONN
-                        } else if prev_is_verb_rentai && cur_pos == PartOfSpeech::Noun {
-                            VERB_RENTAI_TO_NOUN_CONN
-                        } else if prev_pos == Some(PartOfSpeech::Prefix)
-                            && !matches!(
-                                cur_pos,
-                                PartOfSpeech::Noun | PartOfSpeech::Suffix | PartOfSpeech::Prefix
-                            )
-                        {
-                            PREFIX_TO_NON_NOUN_CONN
-                        } else {
-                            connection_cost(prev_pos, cur_pos)
-                        };
+                        let conn = prev.connection_to(POS_BY_IDX[cur_p], info.sahen_suru);
                         let cost = segment_cost(info.len, best_freq) + conn - info.boost;
                         let total = prev_cost + cost;
                         if total < best_cost[i + info.len][cur_p] {
@@ -816,7 +841,7 @@ impl Dictionary {
                 // Costs more than any dictionary segment, so it is used only
                 // where nothing in the dictionary covers the character.
                 const UNKNOWN_CHAR_COST: f64 = 20.0;
-                let unknown_conn = connection_cost(prev_pos, PartOfSpeech::Other);
+                let unknown_conn = connection_cost(prev.pos, PartOfSpeech::Other);
                 let unknown_cost = prev_cost + UNKNOWN_CHAR_COST + unknown_conn;
                 let other_idx = PartOfSpeech::Other.idx();
                 if unknown_cost < best_cost[i + 1][other_idx] {
@@ -826,67 +851,98 @@ impl Dictionary {
             }
         }
 
-        // Pick the min-cost terminal slot at position n
-        let mut final_p = 0;
-        let mut final_cost = INF;
-        for p in 0..PC {
-            if best_cost[n][p] < final_cost {
-                final_cost = best_cost[n][p];
-                final_p = p;
-            }
-        }
-
-        // Reconstruct boundary list by walking back-pointers
-        let mut boundaries = Vec::new();
-        let mut cur_idx = n;
-        let mut cur_p = final_p;
-        while cur_idx > 0 {
-            if let Some((start, prev_p)) = back[cur_idx][cur_p] {
-                boundaries.push((start, cur_idx, Some(POS_BY_IDX[cur_p])));
-                cur_idx = start;
-                cur_p = prev_p;
-            } else {
-                boundaries.push((cur_idx - 1, cur_idx, None));
-                cur_idx -= 1;
-            }
-        }
-        boundaries.reverse();
-
-        // Build segments
-        let segments: Vec<Segment> = boundaries
+        let segments: Vec<Segment> = dp_backtrack(&best_cost, &back)
             .into_iter()
-            .map(|(start, end, dp_pos)| {
-                let reading: String = chars[start..end].iter().collect();
-                let mut candidates: Vec<DictionaryEntry> = self
-                    .lookup(&reading)
-                    .into_iter()
-                    .cloned()
-                    .collect();
-                // The DP chose this span *as* a specific POS (its connection
-                // costs decided it); surface that POS's best candidate first
-                // instead of the reading's raw-frequency leader. E.g.
-                // ほそく+せつめい is won by the Noun slot (補足) because 細く
-                // (連用形) cannot modify a noun, but 細く has the higher
-                // frequency and would otherwise still display on top.
-                if let Some(pos) = dp_pos {
-                    if let Some(k) = candidates.iter().position(|c| c.pos == pos) {
-                        if k > 0 {
-                            let top = candidates.remove(k);
-                            candidates.insert(0, top);
-                        }
-                    }
-                }
-                Segment {
-                    reading,
-                    start,
-                    len: end - start,
-                    candidates,
-                }
-            })
+            .map(|(start, end, dp_pos)| self.dp_segment(&chars, start, end, dp_pos))
             .collect();
 
         let segments = self.split_particle_head_segments(segments);
         self.merge_affix_compounds(segments)
+    }
+
+    /// Per-prefix data for the DP at char position `i` that depends on
+    /// (i, len) only — computed once per prefix instead of once per previous
+    /// POS, so `boost_fn` and its allocations run once.
+    fn dp_prefix_infos<F>(
+        &self,
+        input: &str,
+        byte_offsets: &[usize],
+        i: usize,
+        boost_fn: &F,
+    ) -> Vec<DpPrefixInfo>
+    where
+        F: Fn(&str, &[&DictionaryEntry]) -> f64,
+    {
+        let remaining = &input[byte_offsets[i]..];
+        let prefixes = self.trie.common_prefix_search(remaining);
+        // Longest dictionary word starting here. A learning boost on a
+        // segment shorter than this would let a frequently-typed short word
+        // (e.g. けん→件) fragment a longer compound it is a prefix of
+        // (けんさく→検索 becoming 件＋柵). Suppress the boost in that case so
+        // user learning can reorder candidates but never break a longer
+        // dictionary word apart.
+        let max_prefix_len = prefixes.iter().map(|(l, _)| *l).max().unwrap_or(0);
+
+        prefixes
+            .iter()
+            .map(|&(len, indices)| {
+                // Group candidates by POS; take the max-frequency entry per POS
+                // so each POS transition is scored on its strongest candidate.
+                let mut best_freq_by_pos = [0u32; POS_COUNT];
+                for &idx in indices {
+                    let e = &self.entries[idx];
+                    let p = e.pos.idx();
+                    if e.frequency > best_freq_by_pos[p] {
+                        best_freq_by_pos[p] = e.frequency;
+                    }
+                }
+
+                let reading = &input[byte_offsets[i]..byte_offsets[i + len]];
+                let boost = if len < max_prefix_len {
+                    0.0
+                } else {
+                    let entries: Vec<&DictionaryEntry> =
+                        indices.iter().map(|&idx| &self.entries[idx]).collect();
+                    boost_fn(reading, &entries)
+                };
+                let sahen_suru = is_sahen_suru_reading(reading);
+
+                DpPrefixInfo { len, best_freq_by_pos, boost, sahen_suru }
+            })
+            .collect()
+    }
+
+    /// Build the segment for the DP span `start..end`, chosen as `dp_pos`.
+    fn dp_segment(
+        &self,
+        chars: &[char],
+        start: usize,
+        end: usize,
+        dp_pos: Option<PartOfSpeech>,
+    ) -> Segment {
+        let reading: String = chars[start..end].iter().collect();
+        let mut candidates: Vec<DictionaryEntry> =
+            self.lookup(&reading).into_iter().cloned().collect();
+        // The DP chose this span *as* a specific POS (its connection
+        // costs decided it); surface that POS's best candidate first
+        // instead of the reading's raw-frequency leader. E.g.
+        // ほそく+せつめい is won by the Noun slot (補足) because 細く
+        // (連用形) cannot modify a noun, but 細く has the higher
+        // frequency and would otherwise still display on top.
+        if let Some(pos) = dp_pos {
+            if let Some(k) = candidates.iter().position(|c| c.pos == pos) {
+                if k > 0 {
+                    let top = candidates.remove(k);
+                    candidates.insert(0, top);
+                }
+            }
+        }
+        Segment {
+            reading,
+            start,
+            len: end - start,
+            candidates,
+        }
     }
 
     /// Break up 2-char segments whose reading decomposes as (strong Particle
