@@ -249,6 +249,16 @@ impl HttpLlamaScorer {
         was_fresh
     }
 
+    /// Arm the cooldown and log `what`: `warn!` for the first failure of a
+    /// cooldown window, `debug!` for the repeats inside it.
+    fn report_failure(&self, what: impl std::fmt::Display) {
+        if self.mark_failed() {
+            warn!("HttpLlamaScorer: {what}");
+        } else {
+            debug!("HttpLlamaScorer: {what}");
+        }
+    }
+
     /// Connect to the default endpoint, checking BONOLITH_LLM_ENDPOINT env var.
     pub fn from_default_endpoint() -> Option<Self> {
         Self::new(&Self::default_endpoint())
@@ -308,11 +318,7 @@ impl HttpLlamaScorer {
         let resp = match self.agent.post(&url).send_json(&req) {
             Ok(r) => r,
             Err(e) => {
-                if self.mark_failed() {
-                    warn!("HttpLlamaScorer: completion request failed: {}", e);
-                } else {
-                    debug!("HttpLlamaScorer: completion request failed: {}", e);
-                }
+                self.report_failure(format_args!("completion request failed: {e}"));
                 return NEUTRAL_SCORE;
             }
         };
@@ -325,11 +331,7 @@ impl HttpLlamaScorer {
                 // of the rerank pass sees `is_available() == false` and
                 // falls back to dictionary order rather than mixing real
                 // scores with the neutral fallback (Devin PR #6 #2).
-                if self.mark_failed() {
-                    warn!("HttpLlamaScorer: failed to parse response: {}", e);
-                } else {
-                    debug!("HttpLlamaScorer: failed to parse response: {}", e);
-                }
+                self.report_failure(format_args!("failed to parse response: {e}"));
                 return NEUTRAL_SCORE;
             }
         };
@@ -350,15 +352,7 @@ impl HttpLlamaScorer {
             // real score for this or any subsequent candidate in the pass.
             // Arm the cooldown so `is_available()` flips false and the
             // rerank halts to dictionary order (Devin PR #6 #2).
-            if self.mark_failed() {
-                warn!(
-                    "HttpLlamaScorer: response carried no per-token probs; halting rerank",
-                );
-            } else {
-                debug!(
-                    "HttpLlamaScorer: response carried no per-token probs; halting rerank",
-                );
-            }
+            self.report_failure("response carried no per-token probs; halting rerank");
             return NEUTRAL_SCORE;
         }
 
