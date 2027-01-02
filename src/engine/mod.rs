@@ -281,7 +281,7 @@ fn log_conversion_for_eval(state: &ConversionState) {
     }
     let path = dir.join("conversions.jsonl");
 
-    let ts = std::time::SystemTime::now()
+    let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
@@ -300,7 +300,7 @@ fn log_conversion_for_eval(state: &ConversionState) {
         .collect();
 
     let record = serde_json::json!({
-        "ts": ts,
+        "ts": timestamp,
         "kana": state.kana,
         "composed": state.composed_text(),
         "segments": segments,
@@ -1023,13 +1023,13 @@ impl ConversionEngine {
 
         let katakana = crate::core::romaji::hiragana_to_katakana(&kana);
         let half_katakana = crate::core::romaji::hiragana_to_halfwidth_katakana(&kana);
-        let (romaji, fw_romaji) = match raw_input.as_deref() {
+        let (romaji, fullwidth_romaji) = match raw_input.as_deref() {
             Some(raw) if !raw.is_empty() => {
-                let fw: String = raw
+                let fullwidth: String = raw
                     .chars()
                     .map(|c| crate::core::romaji::to_fullwidth_char(c).unwrap_or(c))
                     .collect();
-                (raw.to_string(), fw)
+                (raw.to_string(), fullwidth)
             }
             _ => (
                 crate::core::romaji::hiragana_to_romaji(&kana),
@@ -1048,7 +1048,7 @@ impl ConversionEngine {
             (KanaForm::Katakana, katakana),
             (KanaForm::HalfwidthKatakana, half_katakana),
             (KanaForm::Romaji, romaji),
-            (KanaForm::FullwidthRomaji, fw_romaji),
+            (KanaForm::FullwidthRomaji, fullwidth_romaji),
         ];
         let selected_text = forms
             .iter()
@@ -1358,12 +1358,12 @@ impl ConversionEngine {
                 .segments
                 .iter()
                 .map(|seg| {
-                    let cands = seg
+                    let scored_candidates = seg
                         .candidates
                         .iter()
                         .map(|s| (s.clone(), user_scorer.score(&seg.reading, s)))
                         .collect();
-                    (seg.reading.clone(), cands)
+                    (seg.reading.clone(), scored_candidates)
                 })
                 .collect()
         };

@@ -146,9 +146,9 @@ async fn main() {
                 }
             };
             let (dict, loaded) = match Dictionary::with_default_store() {
-                Ok(d) => {
-                    let n = d.user_entries().len();
-                    (d, n)
+                Ok(dict) => {
+                    let count = dict.user_entries().len();
+                    (dict, count)
                 }
                 Err(e) => {
                     eprintln!(

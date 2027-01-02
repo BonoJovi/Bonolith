@@ -1314,7 +1314,7 @@ impl BonolithEngine {
             args.push(entry.surface.clone());
         }
 
-        let idx: usize = match run_dialog("zenity", &args) {
+        let selected_index: usize = match run_dialog("zenity", &args) {
             DialogOutcome::Accepted(stdout) => {
                 // zenity --list emits the selected value twice, pipe-joined
                 // ("3|3"), when the user double-clicks a row — the most
@@ -1332,7 +1332,7 @@ impl BonolithEngine {
         };
 
         // Step 2: Ask what to do with the selected entry
-        let selected = &user_entries[idx];
+        let selected = &user_entries[selected_index];
         let action = std::process::Command::new("zenity")
             .args([
                 "--list", "--radiolist",
@@ -1348,16 +1348,16 @@ impl BonolithEngine {
         // can re-fetch the LIVE user entries (a concurrent register /
         // delete may have shifted indices between showing the list and
         // confirming here — bug [17]).
-        let sel_reading = user_entries[idx].reading.clone();
-        let sel_surface = user_entries[idx].surface.clone();
+        let selected_reading = user_entries[selected_index].reading.clone();
+        let selected_surface = user_entries[selected_index].surface.clone();
         drop(user_entries);
 
         match action {
             Ok(out) if out.status.success() => {
                 let choice = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 match choice.as_str() {
-                    "編集" => Self::edit_user_entry(sel_reading, sel_surface),
-                    "削除" => Self::delete_user_entry(sel_reading, sel_surface),
+                    "編集" => Self::edit_user_entry(selected_reading, selected_surface),
+                    "削除" => Self::delete_user_entry(selected_reading, selected_surface),
                     _ => {}
                 }
             }

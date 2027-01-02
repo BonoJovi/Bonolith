@@ -975,23 +975,23 @@ impl Dictionary {
                 && (Self::tail_dominant_is_predicate(seg, self)
                     || followed_by_existential_bunsetsu)
             {
-                let head_r = chars[0].to_string();
-                let tail_r: String = chars[1..].iter().collect();
+                let head_reading = chars[0].to_string();
+                let tail_reading: String = chars[1..].iter().collect();
                 let head_cands: Vec<DictionaryEntry> =
-                    self.lookup(&head_r).into_iter().cloned().collect();
+                    self.lookup(&head_reading).into_iter().cloned().collect();
                 let tail_cands: Vec<DictionaryEntry> =
-                    self.lookup(&tail_r).into_iter().cloned().collect();
+                    self.lookup(&tail_reading).into_iter().cloned().collect();
                 if !head_cands.is_empty() && !tail_cands.is_empty() {
                     let head_start = seg.start;
                     let tail_char_len = chars.len() - 1;
                     out.push(Segment {
-                        reading: head_r,
+                        reading: head_reading,
                         start: head_start,
                         len: 1,
                         candidates: head_cands,
                     });
                     out.push(Segment {
-                        reading: tail_r,
+                        reading: tail_reading,
                         start: head_start + 1,
                         len: tail_char_len,
                         candidates: tail_cands,
@@ -1026,25 +1026,25 @@ impl Dictionary {
                 out.push(seg.clone());
                 continue;
             }
-            let head_r = chars[0].to_string();
-            let tail_r = chars[1].to_string();
+            let head_reading = chars[0].to_string();
+            let tail_reading = chars[1].to_string();
             let head_cands: Vec<DictionaryEntry> =
-                self.lookup(&head_r).into_iter().cloned().collect();
+                self.lookup(&head_reading).into_iter().cloned().collect();
             let tail_cands: Vec<DictionaryEntry> =
-                self.lookup(&tail_r).into_iter().cloned().collect();
+                self.lookup(&tail_reading).into_iter().cloned().collect();
             if head_cands.is_empty() || tail_cands.is_empty() {
                 out.push(seg.clone());
                 continue;
             }
             let head_start = seg.start;
             let head_seg = Segment {
-                reading: head_r,
+                reading: head_reading,
                 start: head_start,
                 len: 1,
                 candidates: head_cands,
             };
             let tail_seg = Segment {
-                reading: tail_r,
+                reading: tail_reading,
                 start: head_start + 1,
                 len: 1,
                 candidates: tail_cands,
@@ -1289,16 +1289,16 @@ impl Dictionary {
         if tail.is_empty() {
             return false;
         }
-        let head_r = first.to_string();
-        let head_ents = dict.lookup(&head_r);
-        let head_strong = head_ents.iter().any(|e| {
+        let head_reading = first.to_string();
+        let head_entries = dict.lookup(&head_reading);
+        let head_strong = head_entries.iter().any(|e| {
             e.pos == PartOfSpeech::Particle && e.frequency >= HEAD_PARTICLE_MIN
         });
         if !head_strong {
             return false;
         }
-        let tail_ents = dict.lookup(&tail);
-        tail_ents.iter().any(|e| {
+        let tail_entries = dict.lookup(&tail);
+        tail_entries.iter().any(|e| {
             matches!(
                 e.pos,
                 PartOfSpeech::Noun | PartOfSpeech::Verb | PartOfSpeech::Adjective
@@ -1332,16 +1332,16 @@ impl Dictionary {
         if tail.chars().count() < 2 {
             return false;
         }
-        let head_r = first.to_string();
-        let head_ents = dict.lookup(&head_r);
-        let head_strong = head_ents.iter().any(|e| {
+        let head_reading = first.to_string();
+        let head_entries = dict.lookup(&head_reading);
+        let head_strong = head_entries.iter().any(|e| {
             e.pos == PartOfSpeech::Particle && e.frequency >= HEAD_PARTICLE_MIN
         });
         if !head_strong {
             return false;
         }
-        let tail_ents = dict.lookup(&tail);
-        tail_ents.first().map_or(false, |top| {
+        let tail_entries = dict.lookup(&tail);
+        tail_entries.first().map_or(false, |top| {
             matches!(top.pos, PartOfSpeech::Adjective | PartOfSpeech::Verb)
         })
     }
@@ -1585,7 +1585,7 @@ impl Dictionary {
                         // 政治家 / 芸術家 / 研究家 discoverable next to the
                         // 化 leader from a single reading.
                         fn take_top<'a>(
-                            cands: &'a [DictionaryEntry],
+                            compounds: &'a [DictionaryEntry],
                             role: Option<PartOfSpeech>,
                         ) -> Vec<&'a DictionaryEntry> {
                             if let Some(p) = role {
@@ -1608,7 +1608,7 @@ impl Dictionary {
                                     | PartOfSpeech::Conjunction => 1,
                                     _ => 5,
                                 };
-                                let filtered: Vec<&DictionaryEntry> = cands
+                                let filtered: Vec<&DictionaryEntry> = compounds
                                     .iter()
                                     .filter(|e| e.pos == p)
                                     .take(cap)
@@ -1617,7 +1617,7 @@ impl Dictionary {
                                     return filtered;
                                 }
                             }
-                            cands.iter().take(5).collect()
+                            compounds.iter().take(5).collect()
                         }
                         // Noun+Particle / Verb+Aux: the left side's role is
                         // fixed by the merge rule, so drop homographs of the
@@ -1663,15 +1663,15 @@ impl Dictionary {
                         } else {
                             &left_filtered
                         };
-                        let l_tops = take_top(left_pool, l_role);
-                        let r_tops = take_top(&right.candidates, r_role);
-                        let mr = merged_reading.clone();
-                        let mut cands: Vec<DictionaryEntry> = l_tops
+                        let left_tops = take_top(left_pool, l_role);
+                        let right_tops = take_top(&right.candidates, r_role);
+                        let merged = merged_reading.clone();
+                        let mut compounds: Vec<DictionaryEntry> = left_tops
                             .iter()
                             .flat_map(|l| {
-                                let mr = mr.clone();
-                                r_tops.iter().map(move |r| DictionaryEntry {
-                                    reading: mr.clone(),
+                                let merged = merged.clone();
+                                right_tops.iter().map(move |r| DictionaryEntry {
+                                    reading: merged.clone(),
                                     surface: format!("{}{}", l.surface, r.surface),
                                     pos: synthetic_pos,
                                     frequency: l.frequency.min(r.frequency),
@@ -1685,7 +1685,7 @@ impl Dictionary {
                         // 話が — which can't head a particle-terminated
                         // bunsetsu, so skip it there.
                         if !is_noun_particle {
-                            cands.extend(
+                            compounds.extend(
                                 self.probe_2piece_alternatives(&merged_reading, r_role),
                             );
                         }
@@ -1693,17 +1693,17 @@ impl Dictionary {
                         // surfaces globally (not just adjacent — same-surface
                         // entries land far apart when many surfaces share the
                         // same freq band and would slip past dedup_by).
-                        cands.sort_by(|a, b| b.frequency.cmp(&a.frequency));
+                        compounds.sort_by(|a, b| b.frequency.cmp(&a.frequency));
                         let mut seen: std::collections::HashSet<String> =
                             std::collections::HashSet::new();
-                        cands.retain(|e| seen.insert(e.surface.clone()));
+                        compounds.retain(|e| seen.insert(e.surface.clone()));
                         // 30 keeps the long-tail Suffix homograph reachable
                         // (for せいじか, top-5 Suffix × top-5 left Noun fills
                         // 25 slots at freq bands 5054/3255/2784/2682/2598 —
                         // 家 sits in the last band).
                         const MAX_COMPOUND_CANDIDATES: usize = 30;
-                        cands.truncate(MAX_COMPOUND_CANDIDATES);
-                        cands
+                        compounds.truncate(MAX_COMPOUND_CANDIDATES);
+                        compounds
                     }
                 };
                 *left = Segment {
@@ -1752,22 +1752,22 @@ impl Dictionary {
         }
         let mut out: Vec<DictionaryEntry> = Vec::new();
         for split in 1..chars.len() {
-            let (lb, rb) = (byte_offsets[split], byte_offsets[chars.len()]);
-            let left_r = &reading[..lb];
-            let right_r = &reading[lb..rb];
+            let (split_byte, end_byte) = (byte_offsets[split], byte_offsets[chars.len()]);
+            let left_reading = &reading[..split_byte];
+            let right_reading = &reading[split_byte..end_byte];
             let left_char_count = split;
             let right_char_count = chars.len() - split;
-            let l_ents = self.lookup(left_r);
-            let r_ents = self.lookup(right_r);
-            if l_ents.is_empty() || r_ents.is_empty() {
+            let left_entries = self.lookup(left_reading);
+            let right_entries = self.lookup(right_reading);
+            if left_entries.is_empty() || right_entries.is_empty() {
                 continue;
             }
-            for l in l_ents.iter().take(PIECE_TOP) {
-                if !matches!(l.pos, PartOfSpeech::Noun | PartOfSpeech::Prefix) {
+            for left_entry in left_entries.iter().take(PIECE_TOP) {
+                if !matches!(left_entry.pos, PartOfSpeech::Noun | PartOfSpeech::Prefix) {
                     continue;
                 }
-                for r in r_ents.iter().take(PIECE_TOP) {
-                    if !matches!(r.pos, PartOfSpeech::Noun | PartOfSpeech::Suffix) {
+                for right_entry in right_entries.iter().take(PIECE_TOP) {
+                    if !matches!(right_entry.pos, PartOfSpeech::Noun | PartOfSpeech::Suffix) {
                         continue;
                     }
                     // Noun+Noun alternatives are only trustworthy when the
@@ -1779,9 +1779,9 @@ impl Dictionary {
                     // homographs degenerate into nonsense compounds like
                     // お願い+市 or 何+忍 that would sort above the
                     // legitimate Noun+Suffix product on raw freq alone.
-                    if l.pos == PartOfSpeech::Noun
-                        && r.pos == PartOfSpeech::Noun
-                        && (right_char_count < 2 || r.frequency < STRONG_RIGHT_NOUN_MIN)
+                    if left_entry.pos == PartOfSpeech::Noun
+                        && right_entry.pos == PartOfSpeech::Noun
+                        && (right_char_count < 2 || right_entry.frequency < STRONG_RIGHT_NOUN_MIN)
                     {
                         continue;
                     }
@@ -1802,29 +1802,29 @@ impl Dictionary {
                     //     still passes.
                     // Non-Suffix intents keep the full alternatives.
                     if matches!(intent_right_role, Some(PartOfSpeech::Suffix))
-                        && r.pos != PartOfSpeech::Suffix
+                        && right_entry.pos != PartOfSpeech::Suffix
                     {
-                        let right_dominant_is_noun = r_ents
+                        let right_dominant_is_noun = right_entries
                             .first()
                             .map_or(false, |top| top.pos == PartOfSpeech::Noun);
-                        if !right_dominant_is_noun || r.frequency < STRONG_RIGHT_NOUN_MIN {
+                        if !right_dominant_is_noun || right_entry.frequency < STRONG_RIGHT_NOUN_MIN {
                             continue;
                         }
                     }
                     // Guard against 1-char Prefix+Noun where the "Prefix"
                     // is a weak homograph — same reasoning as the Noun+Noun
                     // rule above.
-                    if l.pos == PartOfSpeech::Prefix
+                    if left_entry.pos == PartOfSpeech::Prefix
                         && left_char_count < 2
-                        && l.frequency < STRONG_PREFIX_MIN
+                        && left_entry.frequency < STRONG_PREFIX_MIN
                     {
                         continue;
                     }
                     out.push(DictionaryEntry {
                         reading: reading.to_string(),
-                        surface: format!("{}{}", l.surface, r.surface),
+                        surface: format!("{}{}", left_entry.surface, right_entry.surface),
                         pos: PartOfSpeech::Noun,
-                        frequency: l.frequency.min(r.frequency),
+                        frequency: left_entry.frequency.min(right_entry.frequency),
                     });
                 }
             }
@@ -4326,12 +4326,12 @@ mod tests {
     #[test]
     fn tokoro_defaults_to_tokoro_place() {
         let dict = Dictionary::new();
-        let cands = &dict.segment("ところ")[0].candidates;
+        let compounds = &dict.segment("ところ")[0].candidates;
         assert_eq!(
-            cands.first().map(|e| e.surface.as_str()),
+            compounds.first().map(|e| e.surface.as_str()),
             Some("所"),
             "got {:?}",
-            cands.iter().map(|e| e.surface.as_str()).take(3).collect::<Vec<_>>(),
+            compounds.iter().map(|e| e.surface.as_str()).take(3).collect::<Vec<_>>(),
         );
     }
 

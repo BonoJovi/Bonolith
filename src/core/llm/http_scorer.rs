@@ -232,11 +232,11 @@ impl HttpLlamaScorer {
 
     /// True if we are currently inside the fail-fast cooldown window.
     fn cooldown_active(&self) -> bool {
-        let ts = self.warned_at.load(Ordering::Relaxed);
-        if ts == 0 {
+        let warned_at = self.warned_at.load(Ordering::Relaxed);
+        if warned_at == 0 {
             return false;
         }
-        Self::now_secs().saturating_sub(ts) < WARNED_COOLDOWN.as_secs()
+        Self::now_secs().saturating_sub(warned_at) < WARNED_COOLDOWN.as_secs()
     }
 
     /// Mark that a request just failed. Returns true if this is the first
