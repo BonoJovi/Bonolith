@@ -104,9 +104,12 @@ def prompt_readings(kana: str, expected: list[str], segments: list[dict]) -> lis
     default = " ".join(logged) if len(logged) == len(expected) and "".join(logged) == kana else ""
     while True:
         readings = prompt(
-            f"expected_readings (hiragana per segment, space-separated; joined must be {kana!r})",
+            f"expected_readings (hiragana per segment, separated by ASCII spaces; joined must be {kana!r})",
             default=default,
-        ).split()
+        )
+        # Split on ASCII spaces only: str.split() would also drop a fullwidth
+        # space (U+3000, typed with Shift+Space) that is part of the reading.
+        readings = [r for r in readings.split(" ") if r]
         if len(readings) != len(expected):
             print(f"  -> need {len(expected)} reading(s), one per expected segment; got {len(readings)}")
             continue
