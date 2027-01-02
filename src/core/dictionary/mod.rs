@@ -323,11 +323,13 @@ const SAHEN_SURU_ENTRIES: &[(&str, u32)] = &[
     ("してる", 8500),
     // Desiderative: load_verb_desiderative_forms only derives 〜たい from
     // kanji verbs, so hiragana する had none and 勉強したい lost したい to
-    // the Noun 四諦 (4614) via した+い.
-    ("したい", 9000),
-    ("したくない", 9000),
-    ("したかった", 9000),
-    ("したくて", 9000),
+    // the Noun 四諦 (4614) via した+い. 6000 like し: at 9000 the Noun→サ変
+    // discount let したい steal noun boundaries (げんしたいき → げん+したい+き
+    // instead of 原子+大気).
+    ("したい", 6000),
+    ("したくない", 6000),
+    ("したかった", 6000),
+    ("したくて", 6000),
 ];
 
 /// Readings that, as a Verb directly after a Noun, are the サ変 する
@@ -3473,6 +3475,10 @@ mod tests {
         assert_eq!(readings, vec!["べんきょう", "したい"]);
         assert_eq!(segs[1].candidates[0].surface, "したい");
         assert_eq!(dict.lookup("したい")[0].surface, "したい");
+        // ...without taking over a Noun+Noun boundary that spans し|たい.
+        let readings: Vec<String> =
+            dict.segment("げんしたいき").into_iter().map(|s| s.reading).collect();
+        assert_eq!(readings, vec!["げんし", "たいき"]);
     }
 
     #[test]
