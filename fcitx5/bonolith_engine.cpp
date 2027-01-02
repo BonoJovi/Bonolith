@@ -173,9 +173,12 @@ void BonolithState::updateUI() {
 
 void BonolithState::showPreedit(fcitx::InputPanel &panel,
                                 const fcitx::Text &preedit) {
-    if (ic_->capabilityFlags().test(fcitx::CapabilityFlag::Preedit)) {
-        panel.setClientPreedit(preedit);
-    } else {
+    // Always keep the client preedit: without CapabilityFlag::Preedit,
+    // InputContext::updatePreedit() doesn't send it to the app, but
+    // Fcitx5's focus-out handler still commits it for clients lacking
+    // ClientUnfocusCommit (XIM), so typed text survives Alt+Tab.
+    panel.setClientPreedit(preedit);
+    if (!ic_->capabilityFlags().test(fcitx::CapabilityFlag::Preedit)) {
         panel.setPreedit(preedit);
     }
 }
