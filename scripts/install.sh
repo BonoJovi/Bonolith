@@ -82,8 +82,10 @@ stale() {
         fi
     done
 }
+# CMakeLists.txt is left out: a version-only bump there doesn't relink the
+# addon, so the check could never be satisfied by the suggested rebuild.
 stale fcitx5/build/fcitx5-bonolith.so "rebuild: cd fcitx5/build && cmake .. && make" \
-    fcitx5/*.cpp fcitx5/*.h fcitx5/CMakeLists.txt
+    fcitx5/*.cpp fcitx5/*.h
 if [ "$missing" -eq 1 ]; then
     echo "" >&2
     echo "Install aborted — see missing or stale artifacts above." >&2
