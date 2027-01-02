@@ -67,9 +67,28 @@ check data/bonolith.xml                        "missing source file"
 check fcitx5/bonolith-addon.conf               "missing source file"
 check fcitx5/bonolith-im.conf                  "missing source file"
 check scripts/bonolith-llm-server.service      "missing source file"
+# A build older than its sources would silently install the previous
+# behaviour (this script copies the artifacts; it does not build them).
+stale() {
+    local artifact="$1" hint="$2"
+    shift 2
+    [ -f "$artifact" ] || return 0
+    local src
+    for src in "$@"; do
+        if [ "$src" -nt "$artifact" ]; then
+            echo "Stale: $artifact is older than $src ($hint)" >&2
+            missing=1
+            return 0
+        fi
+    done
+}
+# CMakeLists.txt is left out: a version-only bump there doesn't relink the
+# addon, so the check could never be satisfied by the suggested rebuild.
+stale fcitx5/build/fcitx5-bonolith.so "rebuild: cd fcitx5/build && cmake .. && make" \
+    fcitx5/*.cpp fcitx5/*.h
 if [ "$missing" -eq 1 ]; then
     echo "" >&2
-    echo "Install aborted — see missing artifacts above." >&2
+    echo "Install aborted — see missing or stale artifacts above." >&2
     exit 1
 fi
 
