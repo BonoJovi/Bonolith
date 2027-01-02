@@ -491,6 +491,113 @@ fn dp_backtrack(
     boundaries
 }
 
+/// How two adjacent segments merge in `merge_affix_compounds`, decided by
+/// their (effective) parts of speech.
+struct AffixMerge {
+    /// POS of the merged segment.
+    merged_pos: PartOfSpeech,
+    /// Which side plays which role in the synthetic surface? For affix
+    /// compounds we want to filter candidates to their role (Prefix / Noun /
+    /// Suffix) so the Cartesian product doesn't pull in the same homograph
+    /// that dominant_pos already side-stepped (せいじ+か's か Particle at 7424).
+    left_role: Option<PartOfSpeech>,
+    right_role: Option<PartOfSpeech>,
+    is_noun_particle: bool,
+    is_verb_aux: bool,
+}
+
+impl AffixMerge {
+    /// The merge rule for (left, right), or `None` when the pair stays apart.
+    fn for_pair(left: Option<PartOfSpeech>, right: Option<PartOfSpeech>) -> Option<Self> {
+        use PartOfSpeech::*;
+        let (merged_pos, left_role, right_role) = match (left?, right?) {
+            // Noun+Particle: use Particle so the result doesn't re-trigger N+P.
+            // Filter the right side to Particle POS only. Without this,
+            // take_top's top-5 pulls in the homograph Noun candidates for
+            // common trailing particles (は→刃/歯/覇/葉, の→之/野/盧) and the
+            // Cartesian product ships nonsense compounds like 後刃 / 私之 /
+            // 跡刃 as visible candidates. Left stays unfiltered so the
+            // dictionary's kana entry for the stem (わたし, あと …) keeps
+            // surfacing alongside the kanji form. Verb+Aux and Noun+Conj get
+            // the same treatment for the same reason (auxiliary / conjunction
+            // homographs would otherwise leak through).
+            (Noun, Particle) => (Particle, None, Some(Particle)),
+            // Verb+Aux: verbal complex (食べ+たい, 見た+かった)
+            (Verb, Auxiliary) => (Auxiliary, None, Some(Auxiliary)),
+            // Noun+Conj: clause head (天気+だから, 学生+だが)
+            (Noun, Conjunction) => (Conjunction, None, Some(Conjunction)),
+            // Affix compounds: always produce Noun
+            (Noun, Suffix) => (Noun, Some(Noun), Some(Suffix)),
+            (Prefix, Noun) => (Noun, Some(Prefix), Some(Noun)),
+            (Prefix, Suffix) => (Noun, Some(Prefix), Some(Suffix)),
+            _ => return None,
+        };
+        Some(Self {
+            merged_pos,
+            left_role,
+            right_role,
+            is_noun_particle: (left, right) == (Some(Noun), Some(Particle)),
+            is_verb_aux: (left, right) == (Some(Verb), Some(Auxiliary)),
+        })
+    }
+}
+
+/// Noun+Particle / Verb+Aux: the left side's role is fixed by the merge
+/// rule, so drop homographs of the opposite class before the Cartesian
+/// product. Otherwise これ's imperative Verbs (凝れ / 梱れ) ship 凝れに for
+/// これに, and して's Noun 仕手 ships 仕手ください for してください. Empty for
+/// other merges (the caller then uses every left candidate).
+fn left_candidates_for_role(candidates: &[DictionaryEntry], rule: &AffixMerge) -> Vec<DictionaryEntry> {
+    let is_predicate = |e: &&DictionaryEntry| {
+        matches!(
+            e.pos,
+            PartOfSpeech::Verb | PartOfSpeech::Adjective | PartOfSpeech::Auxiliary
+        )
+    };
+    if rule.is_noun_particle {
+        candidates.iter().filter(|e| !is_predicate(e)).cloned().collect()
+    } else if rule.is_verb_aux {
+        candidates.iter().filter(is_predicate).cloned().collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Top candidates of one side for the compound Cartesian product.
+///
+/// Widened to 5 (was 3) so common Suffix homograph groups still surface their
+/// long-tail members: for か, top-5 Suffix reaches 家 (rank 5), keeping 政治家
+/// / 芸術家 / 研究家 discoverable next to the 化 leader from a single reading.
+fn top_candidates_for_role(
+    candidates: &[DictionaryEntry],
+    role: Option<PartOfSpeech>,
+) -> Vec<&DictionaryEntry> {
+    const OPEN_CLASS_TOP: usize = 5;
+    const CLOSED_CLASS_TOP: usize = 1;
+    if let Some(p) = role {
+        // Functional POS are near-closed classes where the top-frequency
+        // entry is the modern-Japanese default and the long tail is
+        // archaic/rare (の's Particle homograph 之, は's Particle homograph 巴,
+        // だ's Auxiliary homograph 抱 …). Enumerating those on the Cartesian
+        // product produces "後之" / "私之" style nonsense candidates. Cap to
+        // top-1 for Particle / Auxiliary / Conjunction; the open-class Suffix
+        // / Noun / Prefix roles still enumerate the top-5 so long-tail
+        // homographs (家 for か) stay reachable.
+        let cap = match p {
+            PartOfSpeech::Particle | PartOfSpeech::Auxiliary | PartOfSpeech::Conjunction => {
+                CLOSED_CLASS_TOP
+            }
+            _ => OPEN_CLASS_TOP,
+        };
+        let filtered: Vec<&DictionaryEntry> =
+            candidates.iter().filter(|e| e.pos == p).take(cap).collect();
+        if !filtered.is_empty() {
+            return filtered;
+        }
+    }
+    candidates.iter().take(OPEN_CLASS_TOP).collect()
+}
+
 impl Dictionary {
     /// Create a new dictionary pre-loaded with the built-in word set.
     pub fn new() -> Self {
@@ -1506,8 +1613,8 @@ impl Dictionary {
     fn merge_affix_compounds(&self, mut segs: Vec<Segment>) -> Vec<Segment> {
         let mut i = 0;
         while i + 1 < segs.len() {
-            let raw_cur = Self::dominant_pos(&segs[i]);
-            let raw_nxt = Self::dominant_pos(&segs[i + 1]);
+            let raw_left_pos = Self::dominant_pos(&segs[i]);
+            let raw_right_pos = Self::dominant_pos(&segs[i + 1]);
             // First pass: refine the right POS given the raw left POS. Then
             // refine the left POS given the refined right POS. Two passes let
             // Noun+Noun cases where BOTH sides need reclassification (さい+
@@ -1521,257 +1628,127 @@ impl Dictionary {
             let next_after_right_dominant = segs
                 .get(i + 2)
                 .and_then(|s| Self::dominant_pos(s));
-            let nxt = Self::effective_right_merge_pos(
+            let right_pos = Self::effective_right_merge_pos(
                 &segs[i + 1],
-                raw_nxt,
-                raw_cur,
+                raw_right_pos,
+                raw_left_pos,
                 &segs[i].reading,
                 next_after_right_dominant,
                 self,
             );
-            let cur = Self::effective_left_merge_pos(&segs[i], raw_cur, nxt);
-            if let Some(merged) = Self::merge_noun_shi(&segs[i], &segs[i + 1], cur, nxt) {
+            let left_pos = Self::effective_left_merge_pos(&segs[i], raw_left_pos, right_pos);
+            if let Some(merged) =
+                Self::merge_noun_shi(&segs[i], &segs[i + 1], left_pos, right_pos)
+            {
                 segs.remove(i + 1);
                 segs[i] = merged;
                 i += 1;
                 continue;
             }
-            let is_noun_particle = matches!(
-                (cur, nxt),
-                (Some(PartOfSpeech::Noun), Some(PartOfSpeech::Particle))
-            );
-            let merge_right_pos = match (cur, nxt) {
-                // Noun+Particle: use Particle so the result doesn't re-trigger N+P
-                (Some(PartOfSpeech::Noun), Some(PartOfSpeech::Particle)) => {
-                    Some(PartOfSpeech::Particle)
-                }
-                // Verb+Aux: verbal complex (食べ+たい, 見た+かった)
-                (Some(PartOfSpeech::Verb), Some(PartOfSpeech::Auxiliary)) => {
-                    Some(PartOfSpeech::Auxiliary)
-                }
-                // Noun+Conj: clause head (天気+だから, 学生+だが)
-                (Some(PartOfSpeech::Noun), Some(PartOfSpeech::Conjunction)) => {
-                    Some(PartOfSpeech::Conjunction)
-                }
-                // Affix compounds: always produce Noun
-                (Some(PartOfSpeech::Noun), Some(PartOfSpeech::Suffix))
-                | (Some(PartOfSpeech::Prefix), Some(PartOfSpeech::Noun))
-                | (Some(PartOfSpeech::Prefix), Some(PartOfSpeech::Suffix)) => {
-                    Some(PartOfSpeech::Noun)
-                }
-                _ => None,
-            };
-            let Some(synthetic_pos) = merge_right_pos else {
+            let Some(rule) = AffixMerge::for_pair(left_pos, right_pos) else {
                 i += 1;
                 continue;
             };
-            {
-                let right = segs.remove(i + 1);
-                let left = &mut segs[i];
-                let merged_reading = format!("{}{}", left.reading, right.reading);
-                // Which side plays which role in the synthetic surface? For
-                // affix compounds we want to filter candidates to their role
-                // (Prefix / Noun / Suffix) so the Cartesian product doesn't
-                // pull in the same homograph that dominant_pos already
-                // side-stepped (せいじ+か's か Particle at 7424).
-                let (l_role, r_role) = match (cur, nxt) {
-                    (Some(PartOfSpeech::Noun), Some(PartOfSpeech::Suffix)) => {
-                        (Some(PartOfSpeech::Noun), Some(PartOfSpeech::Suffix))
-                    }
-                    (Some(PartOfSpeech::Prefix), Some(PartOfSpeech::Noun)) => {
-                        (Some(PartOfSpeech::Prefix), Some(PartOfSpeech::Noun))
-                    }
-                    (Some(PartOfSpeech::Prefix), Some(PartOfSpeech::Suffix)) => {
-                        (Some(PartOfSpeech::Prefix), Some(PartOfSpeech::Suffix))
-                    }
-                    // Noun+Particle: filter the right side to Particle POS
-                    // only. Without this, take_top's top-5 pulls in the
-                    // homograph Noun candidates for common trailing
-                    // particles (は→刃/歯/覇/葉, の→之/野/盧) and the
-                    // Cartesian product ships nonsense compounds like
-                    // 後刃 / 私之 / 跡刃 as visible candidates. Left stays
-                    // unfiltered so the dictionary's kana entry for the
-                    // stem (わたし, あと …) keeps surfacing alongside the
-                    // kanji form. Verb+Aux and Noun+Conj get the same
-                    // treatment for the same reason (auxiliary / conjunction
-                    // homographs would otherwise leak through).
-                    (Some(PartOfSpeech::Noun), Some(PartOfSpeech::Particle)) => {
-                        (None, Some(PartOfSpeech::Particle))
-                    }
-                    (Some(PartOfSpeech::Verb), Some(PartOfSpeech::Auxiliary)) => {
-                        (None, Some(PartOfSpeech::Auxiliary))
-                    }
-                    (Some(PartOfSpeech::Noun), Some(PartOfSpeech::Conjunction)) => {
-                        (None, Some(PartOfSpeech::Conjunction))
-                    }
-                    _ => (None, None),
-                };
-                let merged_candidates = {
-                    // For Noun+Particle, always use Cartesian product: the DP
-                    // already chose N+P over any homophone dict entry (e.g.
-                    // きょうは→教派), so preserving that intent is correct.
-                    let skip_dict = is_noun_particle;
-                    let from_dict: Vec<DictionaryEntry> = if skip_dict {
-                        vec![]
-                    } else {
-                        self.lookup(&merged_reading).into_iter().cloned().collect()
-                    };
-                    if !from_dict.is_empty() {
-                        from_dict
-                    } else {
-                        // Synthetic: Cartesian product of top-5 candidates
-                        // from each side, filtered by role when this is an
-                        // affix compound. Filtering falls back to the raw
-                        // top-5 if the role-filtered list is empty (defensive
-                        // — shouldn't happen once effective_right_merge_pos
-                        // fires, but keeps the merge productive either way).
-                        //
-                        // Additionally probe alternative 2-piece splits of
-                        // the merged reading: when the DP picked さいかく+
-                        // にん (才覚 4426 + 人 Suffix 1859) the primary
-                        // cartesian top is 才覚人 at 1859, but the same
-                        // reading also decomposes as さい+かくにん (再/際
-                        // + 確認). Merging those alternatives into the
-                        // candidate list keeps 再確認 / 何時間 reachable
-                        // instead of disappearing under a suboptimal DP
-                        // choice.
-                        // Widened to 5 (was 3) so common Suffix homograph
-                        // groups still surface their long-tail members: for
-                        // か, top-5 Suffix reaches 家 (rank 5), keeping
-                        // 政治家 / 芸術家 / 研究家 discoverable next to the
-                        // 化 leader from a single reading.
-                        fn take_top<'a>(
-                            compounds: &'a [DictionaryEntry],
-                            role: Option<PartOfSpeech>,
-                        ) -> Vec<&'a DictionaryEntry> {
-                            if let Some(p) = role {
-                                // Functional POS are near-closed classes
-                                // where the top-frequency entry is the
-                                // modern-Japanese default and the long
-                                // tail is archaic/rare (の's Particle
-                                // homograph 之, は's Particle homograph
-                                // 巴, だ's Auxiliary homograph 抱 …).
-                                // Enumerating those on the Cartesian
-                                // product produces "後之" / "私之" style
-                                // nonsense candidates. Cap to top-1 for
-                                // Particle / Auxiliary / Conjunction; the
-                                // open-class Suffix / Noun / Prefix roles
-                                // still enumerate the top-5 so long-tail
-                                // homographs (家 for か) stay reachable.
-                                let cap = match p {
-                                    PartOfSpeech::Particle
-                                    | PartOfSpeech::Auxiliary
-                                    | PartOfSpeech::Conjunction => 1,
-                                    _ => 5,
-                                };
-                                let filtered: Vec<&DictionaryEntry> = compounds
-                                    .iter()
-                                    .filter(|e| e.pos == p)
-                                    .take(cap)
-                                    .collect();
-                                if !filtered.is_empty() {
-                                    return filtered;
-                                }
-                            }
-                            compounds.iter().take(5).collect()
-                        }
-                        // Noun+Particle / Verb+Aux: the left side's role is
-                        // fixed by the merge rule, so drop homographs of the
-                        // opposite class before the Cartesian product.
-                        // Otherwise これ's imperative Verbs (凝れ / 梱れ) ship
-                        // 凝れに for これに, and して's Noun 仕手 ships
-                        // 仕手ください for してください.
-                        let is_verb_aux = matches!(
-                            (cur, nxt),
-                            (Some(PartOfSpeech::Verb), Some(PartOfSpeech::Auxiliary))
-                        );
-                        let left_filtered: Vec<DictionaryEntry> = if is_noun_particle {
-                            left.candidates
-                                .iter()
-                                .filter(|e| {
-                                    !matches!(
-                                        e.pos,
-                                        PartOfSpeech::Verb
-                                            | PartOfSpeech::Adjective
-                                            | PartOfSpeech::Auxiliary
-                                    )
-                                })
-                                .cloned()
-                                .collect()
-                        } else if is_verb_aux {
-                            left.candidates
-                                .iter()
-                                .filter(|e| {
-                                    matches!(
-                                        e.pos,
-                                        PartOfSpeech::Verb
-                                            | PartOfSpeech::Adjective
-                                            | PartOfSpeech::Auxiliary
-                                    )
-                                })
-                                .cloned()
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
-                        let left_pool: &[DictionaryEntry] = if left_filtered.is_empty() {
-                            &left.candidates
-                        } else {
-                            &left_filtered
-                        };
-                        let left_tops = take_top(left_pool, l_role);
-                        let right_tops = take_top(&right.candidates, r_role);
-                        let merged = merged_reading.clone();
-                        let mut compounds: Vec<DictionaryEntry> = left_tops
-                            .iter()
-                            .flat_map(|l| {
-                                let merged = merged.clone();
-                                right_tops.iter().map(move |r| DictionaryEntry {
-                                    reading: merged.clone(),
-                                    surface: format!("{}{}", l.surface, r.surface),
-                                    pos: synthetic_pos,
-                                    frequency: l.frequency.min(r.frequency),
-                                })
-                            })
-                            .collect();
-                        // The 2-piece probe recovers Noun+Suffix / Prefix+Noun
-                        // compounds. For a Noun+Particle merge its Noun+Noun
-                        // alternatives swallow the particle into a bare
-                        // compound — はなし+が → 花+滋賀 (5581) outranked
-                        // 話が — which can't head a particle-terminated
-                        // bunsetsu, so skip it there.
-                        if !is_noun_particle {
-                            compounds.extend(
-                                self.probe_2piece_alternatives(&merged_reading, r_role),
-                            );
-                        }
-                        // Sort highest-freq first, then drop duplicate
-                        // surfaces globally (not just adjacent — same-surface
-                        // entries land far apart when many surfaces share the
-                        // same freq band and would slip past dedup_by).
-                        compounds.sort_by(|a, b| b.frequency.cmp(&a.frequency));
-                        let mut seen: std::collections::HashSet<String> =
-                            std::collections::HashSet::new();
-                        compounds.retain(|e| seen.insert(e.surface.clone()));
-                        // 30 keeps the long-tail Suffix homograph reachable
-                        // (for せいじか, top-5 Suffix × top-5 left Noun fills
-                        // 25 slots at freq bands 5054/3255/2784/2682/2598 —
-                        // 家 sits in the last band).
-                        const MAX_COMPOUND_CANDIDATES: usize = 30;
-                        compounds.truncate(MAX_COMPOUND_CANDIDATES);
-                        compounds
-                    }
-                };
-                *left = Segment {
-                    reading: merged_reading,
-                    start: left.start,
-                    len: left.len + right.len,
-                    candidates: merged_candidates,
-                };
-                // Don't advance i — the new merged segment may itself be mergeable.
-            }
+            let right = segs.remove(i + 1);
+            let left = &mut segs[i];
+            let merged_reading = format!("{}{}", left.reading, right.reading);
+            let candidates = self.merged_candidates(left, &right, &merged_reading, &rule);
+            *left = Segment {
+                reading: merged_reading,
+                start: left.start,
+                len: left.len + right.len,
+                candidates,
+            };
+            // Don't advance i — the new merged segment may itself be mergeable.
         }
         segs
+    }
+
+    /// Candidates for the merge of `left` + `right`: the dictionary's own
+    /// entries for the merged reading when it has any (never for
+    /// Noun+Particle), otherwise synthesized compounds.
+    fn merged_candidates(
+        &self,
+        left: &Segment,
+        right: &Segment,
+        merged_reading: &str,
+        rule: &AffixMerge,
+    ) -> Vec<DictionaryEntry> {
+        // For Noun+Particle, always use Cartesian product: the DP
+        // already chose N+P over any homophone dict entry (e.g.
+        // きょうは→教派), so preserving that intent is correct.
+        let from_dict: Vec<DictionaryEntry> = if rule.is_noun_particle {
+            vec![]
+        } else {
+            self.lookup(merged_reading).into_iter().cloned().collect()
+        };
+        if !from_dict.is_empty() {
+            return from_dict;
+        }
+        self.synthesize_compounds(left, right, merged_reading, rule)
+    }
+
+    /// Synthetic candidates: Cartesian product of top-5 candidates from each
+    /// side, filtered by role when this is an affix compound. Filtering falls
+    /// back to the raw top-5 if the role-filtered list is empty (defensive —
+    /// shouldn't happen once effective_right_merge_pos fires, but keeps the
+    /// merge productive either way).
+    ///
+    /// Additionally probe alternative 2-piece splits of the merged reading:
+    /// when the DP picked さいかく+にん (才覚 4426 + 人 Suffix 1859) the primary
+    /// cartesian top is 才覚人 at 1859, but the same reading also decomposes as
+    /// さい+かくにん (再/際 + 確認). Merging those alternatives into the
+    /// candidate list keeps 再確認 / 何時間 reachable instead of disappearing
+    /// under a suboptimal DP choice.
+    fn synthesize_compounds(
+        &self,
+        left: &Segment,
+        right: &Segment,
+        merged_reading: &str,
+        rule: &AffixMerge,
+    ) -> Vec<DictionaryEntry> {
+        let left_filtered = left_candidates_for_role(&left.candidates, rule);
+        let left_pool: &[DictionaryEntry] = if left_filtered.is_empty() {
+            &left.candidates
+        } else {
+            &left_filtered
+        };
+        let left_tops = top_candidates_for_role(left_pool, rule.left_role);
+        let right_tops = top_candidates_for_role(&right.candidates, rule.right_role);
+        let mut compounds: Vec<DictionaryEntry> = left_tops
+            .iter()
+            .flat_map(|l| {
+                right_tops.iter().map(move |r| DictionaryEntry {
+                    reading: merged_reading.to_string(),
+                    surface: format!("{}{}", l.surface, r.surface),
+                    pos: rule.merged_pos,
+                    frequency: l.frequency.min(r.frequency),
+                })
+            })
+            .collect();
+        // The 2-piece probe recovers Noun+Suffix / Prefix+Noun
+        // compounds. For a Noun+Particle merge its Noun+Noun
+        // alternatives swallow the particle into a bare
+        // compound — はなし+が → 花+滋賀 (5581) outranked
+        // 話が — which can't head a particle-terminated
+        // bunsetsu, so skip it there.
+        if !rule.is_noun_particle {
+            compounds.extend(self.probe_2piece_alternatives(merged_reading, rule.right_role));
+        }
+        // Sort highest-freq first, then drop duplicate
+        // surfaces globally (not just adjacent — same-surface
+        // entries land far apart when many surfaces share the
+        // same freq band and would slip past dedup_by).
+        compounds.sort_by(|a, b| b.frequency.cmp(&a.frequency));
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        compounds.retain(|e| seen.insert(e.surface.clone()));
+        // 30 keeps the long-tail Suffix homograph reachable
+        // (for せいじか, top-5 Suffix × top-5 left Noun fills
+        // 25 slots at freq bands 5054/3255/2784/2682/2598 —
+        // 家 sits in the last band).
+        const MAX_COMPOUND_CANDIDATES: usize = 30;
+        compounds.truncate(MAX_COMPOUND_CANDIDATES);
+        compounds
     }
 
     /// Enumerate 2-piece decompositions of a merged reading whose left half
