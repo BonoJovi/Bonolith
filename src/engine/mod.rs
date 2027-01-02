@@ -25,6 +25,61 @@ use crate::core::{
 };
 use crate::sync::{MutexRecover, RwLockRecover};
 
+// ── Candidate ranking (`effective_score_with` scale) ────────────────────────
+
+/// Dictionary frequencies are divided by this to put them on the ranking
+/// scale: a typical word (3000–9000) lands at 0.3–0.9.
+const FREQUENCY_SCALE: f64 = 10000.0;
+/// Weight of the user-learning score (0.0–1.0) against the scaled
+/// frequency. Learning outweighs any dictionary frequency gap.
+const USER_SCORE_WEIGHT: f64 = 2.0;
+/// Base score of the plain-kana candidate before its own learning is added;
+/// it sits below almost every dictionary entry until the user picks it.
+const KANA_CANDIDATE_BASE_SCORE: f64 = 0.1;
+/// Penalty for an all-katakana surface that differs from the reading
+/// (イイ for いい, テキ for てき): rarely the wanted conversion.
+const KATAKANA_ONLY_PENALTY: f64 = -0.3;
+/// Bonus for a kana surface equal to the reading, by part of speech: lone
+/// particles / auxiliaries (1–2 chars), predicates and adverbs, and nouns
+/// (pronouns such as これ / それ).
+const KANA_FUNCTION_WORD_BONUS: f64 = 0.2;
+const KANA_PREDICATE_BONUS: f64 = 0.15;
+const KANA_NOUN_BONUS: f64 = 0.1;
+/// Longest reading that still counts as a lone particle / auxiliary for
+/// `KANA_FUNCTION_WORD_BONUS`; longer ones are compound merges.
+const LONE_FUNCTION_WORD_MAX_CHARS: usize = 2;
+/// Learned-score boost passed to the segmentation DP is multiplied by this
+/// so it is significant against the DP's segment costs.
+const LEARNED_SEGMENT_BOOST_SCALE: f64 = 10.0;
+
+// ── Segmentation filter (`score_segmentation_heuristic` scale) ──────────────
+
+/// Frequency assumed for a segment with no dictionary candidate.
+const UNKNOWN_SEGMENT_FREQUENCY: f64 = 100.0;
+/// Penalty for a single-char segment that is not a particle / auxiliary
+/// (likely a fragment of a longer word).
+const FRAGMENT_PENALTY: f64 = 1.0;
+/// Scale on the POS connection cost, so a worst-case transition (~8.0)
+/// costs ~2.4 — comparable to a weighted-frequency term but never
+/// dominating it.
+const CONNECTION_COST_WEIGHT: f64 = 0.3;
+/// Penalty per segment, preferring cohesive segmentations.
+const PER_SEGMENT_PENALTY: f64 = 0.5;
+/// Time allowed for the two LLM calls of the segmentation tiebreak.
+const SEGMENTATION_TIEBREAK_BUDGET: Duration = Duration::from_millis(250);
+/// The LLM overrides the heuristic's pick only when it scores the DP's own
+/// segmentation higher by more than this.
+const SEGMENTATION_LLM_OVERRIDE_MARGIN: f64 = 0.15;
+
+// ── LLM rerank (combined score per candidate) ───────────────────────────────
+
+/// Dictionary rank term: 1.0 for the first candidate, falling by up to
+/// this much for the last one reranked.
+const RERANK_RANK_DECAY: f64 = 0.3;
+/// Weights of the dictionary rank term and of the LLM score.
+const RERANK_RANK_WEIGHT: f64 = 0.4;
+const RERANK_LLM_WEIGHT: f64 = 0.6;
+
 /// Candidate-ordering bonus (on the `effective_score_with` scale, where
 /// freq/10000 ≈ 0.3–0.9 and user learning is ×2.0) for entries whose POS
 /// matches the one the segmentation DP chose for the span. Large enough to
@@ -589,7 +644,7 @@ impl ConversionEngine {
                     .iter()
                     .map(|e| user_scorer.score(reading, &e.surface))
                     .fold(0.0_f64, f64::max)
-                    * 10.0 // Scale boost to be significant vs segment cost
+                    * LEARNED_SEGMENT_BOOST_SCALE
             })
             // user_scorer lock released here
         };
@@ -944,7 +999,7 @@ impl ConversionEngine {
     /// Creates a single-segment conversion with hiragana, katakana, half-width katakana,
     /// half-width romaji, and full-width romaji as candidates, and selects the one matching the requested form.
     /// form: 0 = hiragana, 1 = katakana, 2 = half-width katakana, 3 = half-width romaji, 4 = full-width romaji
-    pub fn start_kana_conversion(&mut self, form: usize) -> Option<&ConversionState> {
+    pub fn start_kana_conversion(&mut self, form: KanaForm) -> Option<&ConversionState> {
         // Capture pending romaji buffer (e.g. lone "m" from "vim") BEFORE
         // flush drops it. `preedit()` already shows kana+buffer ("ゔぃm"),
         // so the user expects the buffer chars to survive into every
@@ -982,22 +1037,29 @@ impl ConversionEngine {
             ),
         };
 
-        // Look up the requested form BEFORE deduping. The old code deduped
-        // the vec first and then indexed by `form`, so on strings whose
-        // renderings collide — e.g. "ー" where kana==katakana == "ー" —
-        // F8 (form=2, half-width katakana) mapped to index 2 of the deduped
-        // list, which was the ASCII "-", not "ｰ".
-        let forms = [kana.clone(), katakana, half_katakana, romaji, fw_romaji];
+        // Candidate order: hiragana, katakana, half-width katakana, romaji,
+        // full-width romaji. Look up the requested form BEFORE deduping. The
+        // old code deduped the vec first and then indexed by position, so on
+        // strings whose renderings collide — e.g. "ー" where kana==katakana
+        // == "ー" — F8 (half-width katakana, 3rd) mapped to the 3rd entry of
+        // the deduped list, which was the ASCII "-", not "ｰ".
+        let forms = [
+            (KanaForm::Hiragana, kana.clone()),
+            (KanaForm::Katakana, katakana),
+            (KanaForm::HalfwidthKatakana, half_katakana),
+            (KanaForm::Romaji, romaji),
+            (KanaForm::FullwidthRomaji, fw_romaji),
+        ];
         let selected_text = forms
-            .get(form)
-            .cloned()
-            .unwrap_or_else(|| forms[0].clone());
+            .iter()
+            .find(|(f, _)| *f == form)
+            .map_or_else(|| kana.clone(), |(_, text)| text.clone());
 
         let mut candidates: Vec<String> = Vec::with_capacity(forms.len());
         let mut seen = std::collections::HashSet::new();
-        for f in forms.iter() {
-            if seen.insert(f.clone()) {
-                candidates.push(f.clone());
+        for (_, text) in forms.iter() {
+            if seen.insert(text.clone()) {
+                candidates.push(text.clone());
             }
         }
 
@@ -1013,7 +1075,7 @@ impl ConversionEngine {
                 start: 0,
                 candidates,
                 selected,
-                user_selected: form != 0,
+                user_selected: form != KanaForm::Hiragana,
             }],
             focus: 0,
             // Snapshot the raw input so a subsequent F9/F10 form swap
@@ -1267,7 +1329,7 @@ impl ConversionEngine {
         // frequently selected kana forms can outrank kanji entries.
         if candidates.is_empty() || !candidates.iter().any(|c| c == reading) {
             let kana_user = user_scorer.score(reading, reading);
-            let kana_score = kana_user * 2.0 + 0.1; // small base + user learning
+            let kana_score = kana_user * USER_SCORE_WEIGHT + KANA_CANDIDATE_BASE_SCORE;
             let insert_pos = entries
                 .iter()
                 .position(|e| score(e.borrow()) < kana_score)
@@ -1476,14 +1538,15 @@ impl ConversionEngine {
                                 scorer_lost = true;
                                 break;
                             }
-                            let rank_base = 1.0 - (i as f64 / rerank_count as f64) * 0.3;
+                            let rank_base =
+                                1.0 - (i as f64 / rerank_count as f64) * RERANK_RANK_DECAY;
                             let kana_keep = if i == 0 && kana_is_dict_top && surface == reading {
                                 KANA_TOP_KEEP_BONUS
                             } else {
                                 0.0
                             };
-                            let combined = rank_base * 0.4
-                                + llm_score * 0.6
+                            let combined = rank_base * RERANK_RANK_WEIGHT
+                                + llm_score * RERANK_LLM_WEIGHT
                                 + user * USER_LEARNING_WEIGHT
                                 + kana_keep;
                             top_with_scores.push((i, combined));
@@ -1739,13 +1802,13 @@ impl ConversionEngine {
     /// Compute effective score combining dictionary frequency, user learning,
     /// and surface-form adjustments.
     fn effective_score_with(user_scorer: &UserScorer, reading: &str, entry: &DictionaryEntry) -> f64 {
-        let freq_norm = (entry.frequency as f64) / 10000.0;
+        let freq_norm = (entry.frequency as f64) / FREQUENCY_SCALE;
         let user = user_scorer.score(reading, &entry.surface);
 
         // Surface-form adjustments to correct IPADIC frequency biases
         let surface_adj = Self::surface_adjustment(reading, &entry.surface, entry.pos);
 
-        freq_norm + user * 2.0 + surface_adj
+        freq_norm + user * USER_SCORE_WEIGHT + surface_adj
     }
 
     /// Adjustment based on surface form characteristics.
@@ -1756,7 +1819,7 @@ impl ConversionEngine {
         let all_katakana = !surface.is_empty()
             && surface.chars().all(|c| is_katakana(c) || c == 'ー');
         if all_katakana && surface != reading {
-            return -0.3;
+            return KATAKANA_ONLY_PENALTY;
         }
 
         // If surface exactly matches reading (kana-only), give a small boost
@@ -1773,10 +1836,16 @@ impl ConversionEngine {
                     // 空に 5000) by +0.2, sending 「そらに」→「そらに」
                     // instead of 「空に」. 3+ char readings are almost
                     // always compound merges, never lone particles.
-                    if reading.chars().count() <= 2 { 0.2 } else { 0.0 }
+                    if reading.chars().count() <= LONE_FUNCTION_WORD_MAX_CHARS {
+                        KANA_FUNCTION_WORD_BONUS
+                    } else {
+                        0.0
+                    }
                 }
-                PartOfSpeech::Verb | PartOfSpeech::Adjective | PartOfSpeech::Adverb => 0.15,
-                PartOfSpeech::Noun => 0.1,  // pronouns are Noun
+                PartOfSpeech::Verb | PartOfSpeech::Adjective | PartOfSpeech::Adverb => {
+                    KANA_PREDICATE_BONUS
+                }
+                PartOfSpeech::Noun => KANA_NOUN_BONUS, // pronouns are Noun
                 _ => 0.0,
             };
         }
@@ -1858,7 +1927,7 @@ impl ConversionEngine {
                 // path (one stalled call, then skip). A hard cap
                 // requires plumbing the deadline into HttpLlamaScorer,
                 // which needs a trait signature change we defer here.
-                let deadline = Instant::now() + Duration::from_millis(250);
+                let deadline = Instant::now() + SEGMENTATION_TIEBREAK_BUDGET;
                 // Acquire two real scores or nothing — a partial reading
                 // would compare a real logprob against the neutral 0.5
                 // fallback and pick the wrong segmentation from a
@@ -1904,7 +1973,7 @@ impl ConversionEngine {
                     );
                     // Use LLM result only if it strongly disagrees
                     // (base scores much higher)
-                    if base_llm > best_llm + 0.15 {
+                    if base_llm > best_llm + SEGMENTATION_LLM_OVERRIDE_MARGIN {
                         log::info!(
                             "Segmentation filter: LLM overrode heuristic, keeping base"
                         );
@@ -2097,7 +2166,7 @@ impl ConversionEngine {
 
         for seg in segments {
             let top = seg.candidates.first();
-            let top_freq = top.map(|c| c.frequency as f64).unwrap_or(100.0);
+            let top_freq = top.map(|c| c.frequency as f64).unwrap_or(UNKNOWN_SEGMENT_FREQUENCY);
 
             // Weighted frequency: longer segments contribute more (reward compound recognition)
             let weight = seg.len as f64 / total_chars as f64;
@@ -2109,22 +2178,20 @@ impl ConversionEngine {
                     .map(|c| matches!(c.pos, PartOfSpeech::Particle | PartOfSpeech::Auxiliary))
                     .unwrap_or(false);
                 if !is_particle {
-                    score -= 1.0;
+                    score -= FRAGMENT_PENALTY;
                 }
             }
 
-            // POS-bigram penalty using the dictionary CONN table. Scaled by 0.3
-            // so a worst-case transition (~8.0) costs ~2.4 — comparable to a
-            // weighted-frequency term but never dominates it.
+            // POS-bigram penalty using the dictionary CONN table.
             if let Some(top) = top {
                 let conn = connection_cost(prev_pos, top.pos);
-                score -= conn * 0.3;
+                score -= conn * CONNECTION_COST_WEIGHT;
                 prev_pos = Some(top.pos);
             }
         }
 
         // Bonus for fewer segments (prefer cohesive segmentation)
-        score -= segments.len() as f64 * 0.5;
+        score -= segments.len() as f64 * PER_SEGMENT_PENALTY;
 
         score
     }
@@ -3204,9 +3271,9 @@ mod tests {
         }
         assert_eq!(engine.preedit(), "てすと");
 
-        // F9 → start_kana_conversion(4) = full-width romaji
-        let state = engine.start_kana_conversion(4);
-        assert!(state.is_some(), "start_kana_conversion(4) returned None");
+        // F9 = full-width romaji
+        let state = engine.start_kana_conversion(KanaForm::FullwidthRomaji);
+        assert!(state.is_some(), "start_kana_conversion(FullwidthRomaji) returned None");
         let state = state.unwrap();
         let composed = state.composed_text();
         assert_eq!(composed, "ｔｅｓｕｔｏ", "F9 should produce full-width romaji, got: {}", composed);
@@ -3220,9 +3287,9 @@ mod tests {
         }
         assert_eq!(engine.preedit(), "てすと");
 
-        // F10 → start_kana_conversion(3) = half-width romaji
-        let state = engine.start_kana_conversion(3);
-        assert!(state.is_some(), "start_kana_conversion(3) returned None");
+        // F10 = half-width romaji
+        let state = engine.start_kana_conversion(KanaForm::Romaji);
+        assert!(state.is_some(), "start_kana_conversion(Romaji) returned None");
         let state = state.unwrap();
         let composed = state.composed_text();
         assert_eq!(composed, "tesuto", "F10 should produce half-width romaji, got: {}", composed);
@@ -3234,7 +3301,7 @@ mod tests {
     /// "ｖｉ"/"vi" instead of "ｖｉｍ"/"vim".
     #[test]
     fn f_key_preserves_pending_romaji_buffer() {
-        for (form, expected) in [(3, "vim"), (4, "ｖｉｍ")] {
+        for (form, expected) in [(KanaForm::Romaji, "vim"), (KanaForm::FullwidthRomaji, "ｖｉｍ")] {
             let mut engine = ConversionEngine::new();
             for ch in "vim".chars() {
                 engine.process_key(ch);
@@ -3245,7 +3312,7 @@ mod tests {
             assert_eq!(
                 state.composed_text(),
                 expected,
-                "F-key form {form} lost pending 'm'",
+                "F-key form {form:?} lost pending 'm'",
             );
         }
     }
@@ -3265,7 +3332,7 @@ mod tests {
             engine.process_key(ch);
         }
         engine
-            .start_kana_conversion(1)
+            .start_kana_conversion(KanaForm::Katakana)
             .expect("start_kana_conversion returned None");
         engine
             .commit_conversion()
@@ -3323,7 +3390,7 @@ mod tests {
             .expect("commit_conversion returned None");
         engine.process_key('a');
         let state = engine
-            .start_kana_conversion(3)
+            .start_kana_conversion(KanaForm::Romaji)
             .expect("start_kana_conversion returned None");
         assert_eq!(
             state.composed_text(),
@@ -3338,7 +3405,11 @@ mod tests {
     /// non-kana chars through unchanged, so "vim" → "ゔぃm"/"ヴィm"/"ｳﾞィm".
     #[test]
     fn f_key_pending_buffer_flows_through_kana_forms() {
-        for (form, expected) in [(0, "ゔぃm"), (1, "ヴィm"), (2, "ｳﾞｨm")] {
+        for (form, expected) in [
+            (KanaForm::Hiragana, "ゔぃm"),
+            (KanaForm::Katakana, "ヴィm"),
+            (KanaForm::HalfwidthKatakana, "ｳﾞｨm"),
+        ] {
             let mut engine = ConversionEngine::new();
             for ch in "vim".chars() {
                 engine.process_key(ch);
@@ -3348,7 +3419,7 @@ mod tests {
             assert_eq!(
                 state.composed_text(),
                 expected,
-                "F-key form {form} composition wrong",
+                "F-key form {form:?} composition wrong",
             );
         }
     }
@@ -3358,7 +3429,7 @@ mod tests {
     /// or the kana→romaji derivation would flatten the case.
     #[test]
     fn f_key_preserves_uppercase() {
-        for (form, expected) in [(3, "VIM"), (4, "ＶＩＭ")] {
+        for (form, expected) in [(KanaForm::Romaji, "VIM"), (KanaForm::FullwidthRomaji, "ＶＩＭ")] {
             let mut engine = ConversionEngine::new();
             for ch in "VIM".chars() {
                 engine.process_key(ch);
@@ -3368,7 +3439,7 @@ mod tests {
             assert_eq!(
                 state.composed_text(),
                 expected,
-                "F-key form {form} did not preserve uppercase",
+                "F-key form {form:?} did not preserve uppercase",
             );
         }
     }
@@ -3382,7 +3453,7 @@ mod tests {
             engine.process_key(ch);
         }
         assert_eq!(engine.preedit(), "し");
-        let state = engine.start_kana_conversion(3)
+        let state = engine.start_kana_conversion(KanaForm::Romaji)
             .expect("start_kana_conversion returned None");
         assert_eq!(
             state.composed_text(),
@@ -3398,7 +3469,7 @@ mod tests {
         for ch in "Vim".chars() {
             engine.process_key(ch);
         }
-        let state = engine.start_kana_conversion(3)
+        let state = engine.start_kana_conversion(KanaForm::Romaji)
             .expect("start_kana_conversion returned None");
         assert_eq!(state.composed_text(), "Vim");
     }
@@ -3409,7 +3480,7 @@ mod tests {
     /// from the kana reading and append it as a new candidate.
     #[test]
     fn f_key_repeat_keeps_raw_input_romaji() {
-        for form in [3, 4] {
+        for form in [KanaForm::Romaji, KanaForm::FullwidthRomaji] {
             let mut engine = ConversionEngine::new();
             for ch in "shi".chars() {
                 engine.process_key(ch);
@@ -3421,20 +3492,17 @@ mod tests {
             let first_text = first.composed_text();
             let first_candidates = first.segments[0].candidates.clone();
             // Second press: convert_focused_to path.
-            let second = engine.convert_focused_to(match form {
-                3 => KanaForm::Romaji,
-                4 => KanaForm::FullwidthRomaji,
-                _ => unreachable!(),
-            }).expect("convert_focused_to returned None");
+            let second = engine.convert_focused_to(form)
+                .expect("convert_focused_to returned None");
             assert_eq!(
                 second.composed_text(), first_text,
                 "second F{} press changed the composed text",
-                if form == 3 { 10 } else { 9 },
+                if form == KanaForm::Romaji { 10 } else { 9 },
             );
             assert_eq!(
                 second.segments[0].candidates, first_candidates,
                 "second F{} press appended a spurious kana-derived candidate",
-                if form == 3 { 10 } else { 9 },
+                if form == KanaForm::Romaji { 10 } else { 9 },
             );
         }
     }
@@ -3455,7 +3523,7 @@ mod tests {
         // Retype 'i' — buffer has 'i', but raw_input stays None.
         engine.process_key('i');
         // Now F10 should fall back to kana-derived romaji (lowercase).
-        let state = engine.start_kana_conversion(3)
+        let state = engine.start_kana_conversion(KanaForm::Romaji)
             .expect("start_kana_conversion returned None");
         // The fallback path uses the kana + lowercase pending buffer.
         // Just verify it doesn't panic and returns something non-empty.

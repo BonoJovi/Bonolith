@@ -813,8 +813,11 @@ impl Dictionary {
                 }
 
                 // Fallback: single unknown character → land in the Other slot.
+                // Costs more than any dictionary segment, so it is used only
+                // where nothing in the dictionary covers the character.
+                const UNKNOWN_CHAR_COST: f64 = 20.0;
                 let unknown_conn = connection_cost(prev_pos, PartOfSpeech::Other);
-                let unknown_cost = prev_cost + 20.0 + unknown_conn;
+                let unknown_cost = prev_cost + UNKNOWN_CHAR_COST + unknown_conn;
                 let other_idx = PartOfSpeech::Other.idx();
                 if unknown_cost < best_cost[i + 1][other_idx] {
                     best_cost[i + 1][other_idx] = unknown_cost;
@@ -1257,9 +1260,13 @@ impl Dictionary {
     /// ×3.77) while leaving か (7424 vs 5054, ×1.47) and かい (4582 vs 3704,
     /// ×1.24) firing as before.
     fn particle_dominates_suffix(seg: &Segment) -> bool {
+        const PARTICLE_MIN: u32 = 6000;
+        const PARTICLE_OVER_SUFFIX_RATIO: u32 = 3;
         let top_particle = Self::top_frequency_of(seg, PartOfSpeech::Particle);
         let top_suffix = Self::top_frequency_of(seg, PartOfSpeech::Suffix);
-        top_particle >= 6000 && top_suffix > 0 && top_particle >= top_suffix * 3
+        top_particle >= PARTICLE_MIN
+            && top_suffix > 0
+            && top_particle >= top_suffix * PARTICLE_OVER_SUFFIX_RATIO
     }
 
     /// True when the segment's reading decomposes cleanly as
@@ -1422,12 +1429,13 @@ impl Dictionary {
                 }
                 // Strictly decreasing synthetic freq preserves the
                 // interleaved order through the engine's score sort.
+                const RANK_FREQUENCY_STEP: u32 = 10;
                 let rank = candidates.len() as u32;
                 candidates.push(DictionaryEntry {
                     reading: reading.clone(),
                     surface,
                     pos: PartOfSpeech::Verb,
-                    frequency: base.saturating_sub(rank * 10).max(1),
+                    frequency: base.saturating_sub(rank * RANK_FREQUENCY_STEP).max(1),
                 });
             }
         }
@@ -1693,7 +1701,8 @@ impl Dictionary {
                         // (for せいじか, top-5 Suffix × top-5 left Noun fills
                         // 25 slots at freq bands 5054/3255/2784/2682/2598 —
                         // 家 sits in the last band).
-                        cands.truncate(30);
+                        const MAX_COMPOUND_CANDIDATES: usize = 30;
+                        cands.truncate(MAX_COMPOUND_CANDIDATES);
                         cands
                     }
                 };
@@ -1724,6 +1733,12 @@ impl Dictionary {
         reading: &str,
         intent_right_role: Option<PartOfSpeech>,
     ) -> Vec<DictionaryEntry> {
+        // Entries tried on each side of a split.
+        const PIECE_TOP: usize = 4;
+        // Right Noun frequency that counts as a real compound-forming word,
+        // and Prefix frequency below which a 1-char Prefix is a weak homograph.
+        const STRONG_RIGHT_NOUN_MIN: u32 = 5000;
+        const STRONG_PREFIX_MIN: u32 = 3000;
         let chars: Vec<char> = reading.chars().collect();
         if chars.len() < 3 {
             // 2-char readings can only split as 1+1; the merge already
@@ -1747,11 +1762,11 @@ impl Dictionary {
             if l_ents.is_empty() || r_ents.is_empty() {
                 continue;
             }
-            for l in l_ents.iter().take(4) {
+            for l in l_ents.iter().take(PIECE_TOP) {
                 if !matches!(l.pos, PartOfSpeech::Noun | PartOfSpeech::Prefix) {
                     continue;
                 }
-                for r in r_ents.iter().take(4) {
+                for r in r_ents.iter().take(PIECE_TOP) {
                     if !matches!(r.pos, PartOfSpeech::Noun | PartOfSpeech::Suffix) {
                         continue;
                     }
@@ -1766,7 +1781,7 @@ impl Dictionary {
                     // legitimate Noun+Suffix product on raw freq alone.
                     if l.pos == PartOfSpeech::Noun
                         && r.pos == PartOfSpeech::Noun
-                        && (right_char_count < 2 || r.frequency < 5000)
+                        && (right_char_count < 2 || r.frequency < STRONG_RIGHT_NOUN_MIN)
                     {
                         continue;
                     }
@@ -1792,7 +1807,7 @@ impl Dictionary {
                         let right_dominant_is_noun = r_ents
                             .first()
                             .map_or(false, |top| top.pos == PartOfSpeech::Noun);
-                        if !right_dominant_is_noun || r.frequency < 5000 {
+                        if !right_dominant_is_noun || r.frequency < STRONG_RIGHT_NOUN_MIN {
                             continue;
                         }
                     }
@@ -1801,7 +1816,7 @@ impl Dictionary {
                     // rule above.
                     if l.pos == PartOfSpeech::Prefix
                         && left_char_count < 2
-                        && l.frequency < 3000
+                        && l.frequency < STRONG_PREFIX_MIN
                     {
                         continue;
                     }
@@ -2065,7 +2080,12 @@ impl Dictionary {
             ) && is_kata_dominant(surface)
             {
                 if let Some(&kanji_top) = max_kanji_freq.get(&(reading, pos)) {
-                    let cap = kanji_top.saturating_sub(200).max(500);
+                    // Stay this far below the kanji form, but never under the floor.
+                    const KATA_BELOW_KANJI_MARGIN: u32 = 200;
+                    const KATA_CAP_FLOOR: u32 = 500;
+                    let cap = kanji_top
+                        .saturating_sub(KATA_BELOW_KANJI_MARGIN)
+                        .max(KATA_CAP_FLOOR);
                     if frequency > cap {
                         frequency = cap;
                     }
@@ -2223,6 +2243,8 @@ impl Dictionary {
     fn load_emoji_entries(&mut self) {
         const EMOJI_TSV: &str = include_str!("../../../data/emoji.tsv");
         const EMOJI_BASE_FREQ: u32 = 500;
+        // Each later emoji for the same reading ranks this much lower.
+        const EMOJI_RANK_STEP: u32 = 10;
 
         for line in EMOJI_TSV.lines() {
             let line = line.trim();
@@ -2237,7 +2259,7 @@ impl Dictionary {
                     reading: reading.to_string(),
                     surface: emoji.to_string(),
                     pos: PartOfSpeech::Other,
-                    frequency: EMOJI_BASE_FREQ.saturating_sub(i as u32 * 10),
+                    frequency: EMOJI_BASE_FREQ.saturating_sub(i as u32 * EMOJI_RANK_STEP),
                 });
             }
         }

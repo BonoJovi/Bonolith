@@ -21,6 +21,35 @@ use super::config::{CompiledToggleKey, BonolithConfig};
 use super::factory::ForceEnable;
 use super::keymap::*;
 
+// ── IBus protocol values ────────────────────────────────────────────────────
+
+/// `UpdatePreeditText` mode (IBusPreeditFocusMode): CLEAR drops the preedit
+/// on focus loss, COMMIT lets IBus commit it into the client.
+const PREEDIT_CLEAR: u32 = 0;
+const PREEDIT_COMMIT: u32 = 1;
+/// IBusAttribute type and underline styles.
+const ATTR_TYPE_UNDERLINE: u32 = 1;
+const UNDERLINE_SINGLE: u32 = 1;
+const UNDERLINE_DOUBLE: u32 = 2;
+/// IBusPropType of a plain menu item.
+const PROP_TYPE_NORMAL: u32 = 0;
+/// Candidates shown per page of the lookup table, and its orientation
+/// (0 = horizontal, 1 = vertical).
+const LOOKUP_TABLE_PAGE_SIZE: u32 = 9;
+const LOOKUP_TABLE_VERTICAL: i32 = 1;
+
+/// Property-menu keys, shared by `register_menu` and `property_activate`.
+const PROP_EXPORT: &str = "bonolith-export";
+const PROP_IMPORT: &str = "bonolith-import";
+const PROP_REGISTER_WORD: &str = "bonolith-register-word";
+const PROP_MANAGE_DICT: &str = "bonolith-manage-dict";
+const PROP_CLEAR_LEARNING: &str = "bonolith-clear-learning";
+
+/// zenity's exit code when its `--timeout` expires (treated as Cancel).
+const ZENITY_EXIT_TIMEOUT: i32 = 5;
+/// Longest stderr line quoted in a dialog failure message.
+const DIALOG_ERROR_DETAIL_MAX_CHARS: usize = 300;
+
 /// Path of the GTK register / edit dialog installed by `scripts/install.sh`.
 const WORD_REGISTER_SCRIPT: &str = "/usr/share/bonolith/scripts/bonolith_word_register.py";
 
@@ -61,7 +90,7 @@ fn run_dialog<S: AsRef<std::ffi::OsStr>>(program: &str, args: &[S]) -> DialogOut
     match out.status.code() {
         Some(0) => DialogOutcome::Accepted(String::from_utf8_lossy(&out.stdout).trim().to_string()),
         Some(1) if !is_display_error(&stderr) => DialogOutcome::Cancelled,
-        Some(5) if is_zenity => DialogOutcome::Cancelled,
+        Some(ZENITY_EXIT_TIMEOUT) if is_zenity => DialogOutcome::Cancelled,
         code => {
             let message = dialog_failure_message(program, code, &stderr);
             report_dialog_failure(&message, !is_zenity);
@@ -97,7 +126,7 @@ fn dialog_failure_message(program: &str, code: Option<i32>, stderr: &str) -> Str
         .find(|l| !l.is_empty())
         .unwrap_or("")
         .chars()
-        .take(300)
+        .take(DIALOG_ERROR_DETAIL_MAX_CHARS)
         .collect();
     if detail.is_empty() {
         format!("ダイアログ ({}) の起動に失敗しました（{}）。", program, status)
@@ -330,15 +359,14 @@ fn ibus_property(
     )))
 }
 
-/// Build an IBusAttribute: ("IBusAttribute", {attachments}, type, value, start, end)
-/// type: 1=underline, 2=foreground, 3=background
-/// underline values: 0=none, 1=single, 2=double, 3=low
-fn ibus_attribute(attr_type: u32, value: u32, start: u32, end: u32) -> zvariant::Value<'static> {
+/// Build an underline IBusAttribute over chars `start..end`:
+/// ("IBusAttribute", {attachments}, type, value, start, end)
+fn ibus_underline(style: u32, start: u32, end: u32) -> zvariant::Value<'static> {
     zvariant::Value::new(zvariant::Structure::from((
         "IBusAttribute",
         ibus_attachments(),
-        attr_type,
-        value,
+        ATTR_TYPE_UNDERLINE,
+        style,
         start,
         end,
     )))
@@ -360,11 +388,11 @@ fn ibus_text_with_segments(text: &str, ranges: &[(usize, usize)], focus: usize) 
     let mut attrs = Vec::new();
 
     // Single underline for entire text
-    attrs.push(ibus_attribute(1, 1, 0, total_chars));
+    attrs.push(ibus_underline(UNDERLINE_SINGLE, 0, total_chars));
 
     // Double underline for focused segment
     if let Some(&(start, end)) = ranges.get(focus) {
-        attrs.push(ibus_attribute(1, 2, start as u32, end as u32));
+        attrs.push(ibus_underline(UNDERLINE_DOUBLE, start as u32, end as u32));
     }
 
     ibus_text_with_attrs(text, attrs)
@@ -384,11 +412,11 @@ fn ibus_lookup_table(candidates: &[String], selected: usize) -> zvariant::Value<
     zvariant::Value::new(zvariant::Structure::from((
         "IBusLookupTable",
         ibus_attachments(),
-        9u32,                    // page_size
+        LOOKUP_TABLE_PAGE_SIZE,  // page_size
         selected as u32,         // cursor_pos
         true,                    // cursor_visible
         true,                    // round
-        1i32,                    // orientation: 0=horizontal, 1=vertical
+        LOOKUP_TABLE_VERTICAL,   // orientation
         candidate_values,        // candidates
         labels,                  // labels
     )))
@@ -583,27 +611,27 @@ impl BonolithEngine {
     async fn property_activate(&self, prop_name: &str, _state: u32) {
         info!("Bonolith: PropertyActivate({})", prop_name);
         match prop_name {
-            "bonolith-export" => {
+            PROP_EXPORT => {
                 std::thread::spawn(|| {
                     Self::run_dict_export();
                 });
             }
-            "bonolith-import" => {
+            PROP_IMPORT => {
                 std::thread::spawn(|| {
                     Self::run_dict_import();
                 });
             }
-            "bonolith-register-word" => {
+            PROP_REGISTER_WORD => {
                 std::thread::spawn(|| {
                     Self::run_word_register();
                 });
             }
-            "bonolith-manage-dict" => {
+            PROP_MANAGE_DICT => {
                 std::thread::spawn(|| {
                     Self::run_manage_dict();
                 });
             }
-            "bonolith-clear-learning" => {
+            PROP_CLEAR_LEARNING => {
                 let shared = self.engine.lock_recover().shared_core();
                 std::thread::spawn(move || {
                     Self::run_clear_learning(shared);
@@ -820,7 +848,7 @@ impl BonolithEngine {
                 ibus_text(""),
                 0,
                 false,
-                0,
+                PREEDIT_CLEAR,
             ).await {
                 warn!("Bonolith: preedit neutralise failed: {}", e);
             }
@@ -905,7 +933,7 @@ impl BonolithEngine {
             ibus_text_with_segments(&text, &ranges, focus),
             cursor,
             true,
-            1,
+            PREEDIT_COMMIT,
         ).await.map_err(dbus_failed)?;
 
         // Lookup table for the focused segment's candidates.
@@ -1012,7 +1040,7 @@ impl BonolithEngine {
             ibus_text(""),
             0,
             false,
-            0,
+            PREEDIT_CLEAR,
         ).await {
             warn!("Bonolith: cancel_input preedit neutralise failed: {}", e);
         }
@@ -1034,7 +1062,7 @@ impl BonolithEngine {
         let visible = !text.is_empty();
         // Preedit text must have an underline attribute for terminals to render it
         let preedit_text = if visible {
-            let attrs = vec![ibus_attribute(1, 1, 0, cursor)]; // single underline
+            let attrs = vec![ibus_underline(UNDERLINE_SINGLE, 0, cursor)];
             ibus_text_with_attrs(text, attrs)
         } else {
             ibus_text(text)
@@ -1044,7 +1072,7 @@ impl BonolithEngine {
         // silently lose focus-loss text with mode=0). Escape / Enter
         // paths pre-clear with mode=0 in apply_outcome to prevent
         // double-commit against our own commit_text.
-        Self::update_preedit_text(emitter, preedit_text, cursor, visible, 1).await
+        Self::update_preedit_text(emitter, preedit_text, cursor, visible, PREEDIT_COMMIT).await
             .map_err(dbus_failed)?;
         // Keep lookup and auxiliary explicitly cleared during romaji buildup
         // so no stale state accumulates in the client (Mozc parity).
@@ -1068,28 +1096,28 @@ impl BonolithEngine {
     ) -> zbus::fdo::Result<()> {
         // prop_type: 0=normal, 1=toggle, 2=radio, 3=separator, 4=menu
         let export_prop = ibus_property(
-            "bonolith-export", 0,
+            PROP_EXPORT, PROP_TYPE_NORMAL,
             "辞書エクスポート...", "",
             "辞書をJSONファイルにエクスポート",
         );
         let import_prop = ibus_property(
-            "bonolith-import", 0,
+            PROP_IMPORT, PROP_TYPE_NORMAL,
             "辞書インポート...", "",
             "JSONファイルから辞書をインポート",
         );
         let register_prop = ibus_property(
-            "bonolith-register-word", 0,
+            PROP_REGISTER_WORD, PROP_TYPE_NORMAL,
             "単語登録...", "",
             "ユーザー辞書に新しい単語を登録",
         );
         let manage_prop = ibus_property(
-            "bonolith-manage-dict", 0,
+            PROP_MANAGE_DICT, PROP_TYPE_NORMAL,
             "辞書管理...", "",
             "ユーザー辞書の編集・削除",
         );
 
         let clear_prop = ibus_property(
-            "bonolith-clear-learning", 0,
+            PROP_CLEAR_LEARNING, PROP_TYPE_NORMAL,
             "学習履歴をクリア...", "",
             "変換の学習履歴をすべて消去する",
         );

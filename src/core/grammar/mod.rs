@@ -186,7 +186,7 @@ impl GrammarEngine {
             .any(|t| t.pos == PartOfSpeech::Particle && is_subject_particle(&t.surface));
         if !has_subject_marker {
             // Only warn if the sentence has enough tokens to expect a subject
-            if tokens.len() >= 3 {
+            if tokens.len() >= MISSING_SUBJECT_MIN_TOKENS {
                 issues.push(GrammarIssue {
                     rule: GrammarRule::MissingSubject,
                     severity: Severity::Warning,
@@ -206,7 +206,7 @@ impl GrammarEngine {
             .iter()
             .any(|t| t.pos == PartOfSpeech::Particle && t.surface == "を");
         if !has_object_marker {
-            if tokens.len() >= 4 {
+            if tokens.len() >= MISSING_OBJECT_MIN_TOKENS {
                 issues.push(GrammarIssue {
                     rule: GrammarRule::MissingObject,
                     severity: Severity::Warning,
@@ -273,14 +273,22 @@ impl GrammarEngine {
     }
 }
 
+/// Score lost per error / per warning (from a perfect 1.0).
+const ERROR_PENALTY: f64 = 0.2;
+const WARNING_PENALTY: f64 = 0.05;
+/// Shortest sentence (in tokens) in which a missing subject / object marker
+/// is worth a warning.
+const MISSING_SUBJECT_MIN_TOKENS: usize = 3;
+const MISSING_OBJECT_MIN_TOKENS: usize = 4;
+
 /// Calculate overall score from issues.
 /// Errors reduce score heavily, warnings reduce slightly.
 fn calculate_score(issues: &[GrammarIssue]) -> f64 {
     let mut score: f64 = 1.0;
     for issue in issues {
         match issue.severity {
-            Severity::Error => score -= 0.2,
-            Severity::Warning => score -= 0.05,
+            Severity::Error => score -= ERROR_PENALTY,
+            Severity::Warning => score -= WARNING_PENALTY,
         }
     }
     score.max(0.0)

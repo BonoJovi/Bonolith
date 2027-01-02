@@ -23,6 +23,9 @@ pub struct UserScorer {
     store: Option<Arc<DictStore>>,
 }
 
+/// Number of selections at which a (reading, surface) score reaches 1.0.
+const SATURATION_SELECTIONS: f64 = 20.0;
+
 impl UserScorer {
     pub fn new() -> Self {
         Self {
@@ -188,7 +191,7 @@ impl UserScorer {
 
         // ln(1 + count) / ln(1 + 20) ≈ saturates at ~1.0 around 20 uses
         // 1 use → 0.23, 2 → 0.36, 5 → 0.59, 10 → 0.79, 20 → 1.0
-        ((count as f64).ln_1p() / (20.0_f64).ln_1p()).min(1.0)
+        ((count as f64).ln_1p() / SATURATION_SELECTIONS.ln_1p()).min(1.0)
     }
 
     /// Default path for the legacy `user_scores.json` (used only by the

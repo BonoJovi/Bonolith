@@ -335,11 +335,11 @@ pub fn dispatch_key(
 
     // F6 → hiragana form (in-conversion swap, or start-then-swap).
     if keyval == KEY_F6 {
-        return kana_form_key(engine, converting, 0, KanaForm::Hiragana);
+        return kana_form_key(engine, converting, KanaForm::Hiragana);
     }
     // F7/F8/F9/F10 → other kana / romaji forms.
-    if let Some((form_idx, form)) = fkey_to_form(keyval) {
-        return kana_form_key(engine, converting, form_idx, form);
+    if let Some(form) = fkey_to_form(keyval) {
+        return kana_form_key(engine, converting, form);
     }
 
     // Conversion-mode key handling. Recognised navigation / commit keys
@@ -489,12 +489,12 @@ fn normalise_keypad(keyval: u32) -> u32 {
     }
 }
 
-fn fkey_to_form(keyval: u32) -> Option<(usize, KanaForm)> {
+fn fkey_to_form(keyval: u32) -> Option<KanaForm> {
     match keyval {
-        KEY_F7 => Some((1, KanaForm::Katakana)),
-        KEY_F8 => Some((2, KanaForm::HalfwidthKatakana)),
-        KEY_F9 => Some((4, KanaForm::FullwidthRomaji)),
-        KEY_F10 => Some((3, KanaForm::Romaji)),
+        KEY_F7 => Some(KanaForm::Katakana),
+        KEY_F8 => Some(KanaForm::HalfwidthKatakana),
+        KEY_F9 => Some(KanaForm::FullwidthRomaji),
+        KEY_F10 => Some(KanaForm::Romaji),
         _ => None,
     }
 }
@@ -505,7 +505,6 @@ fn fkey_to_form(keyval: u32) -> Option<(usize, KanaForm)> {
 fn kana_form_key(
     engine: &mut ConversionEngine,
     converting: &mut bool,
-    form_idx: usize,
     form: KanaForm,
 ) -> KeyOutcome {
     if *converting {
@@ -514,7 +513,7 @@ fn kana_form_key(
         }
         return KeyOutcome::consumed_noop();
     }
-    if engine.start_kana_conversion(form_idx).is_some() {
+    if engine.start_kana_conversion(form).is_some() {
         *converting = true;
         return KeyOutcome::conversion();
     }

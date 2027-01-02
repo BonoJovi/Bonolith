@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
 
-use super::LlmScorer;
+use super::{LlmScorer, NEUTRAL_SCORE};
 
 const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8080";
 const SCORE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -35,6 +35,14 @@ const SCORE_RECV_RESPONSE_TIMEOUT: Duration = Duration::from_millis(1200);
 /// self-heal after a restart of llama-server and long enough that a
 /// wedged server doesn't get pounded on every keystroke.
 const WARNED_COOLDOWN: Duration = Duration::from_secs(30);
+/// Scoring band of `logprob_to_score`: lowest score and width (0.3–0.9).
+const SCORE_BAND_MIN: f64 = 0.3;
+const SCORE_BAND_WIDTH: f64 = 0.6;
+/// Generation budget per candidate: tokens per char (kanji can take more
+/// than one token), slack, and a cap that still bounds a runaway server.
+const PREDICT_TOKENS_PER_CHAR: u32 = 3;
+const PREDICT_TOKENS_SLACK: u32 = 4;
+const PREDICT_TOKENS_MAX: u32 = 256;
 
 /// LLM scorer that communicates with a local llama-server via HTTP.
 pub struct HttpLlamaScorer {
@@ -125,10 +133,10 @@ fn is_unscorable_control(c: char) -> bool {
 /// the 0.5B's, and clamping correct-but-low candidates (~-11) to the floor
 /// would collapse them into ties.
 fn logprob_to_score(avg_logprob: f64) -> f64 {
-    const LO: f64 = -13.0; // → 0.3
-    const HI: f64 = -2.0; // → 0.9
+    const LO: f64 = -13.0; // → SCORE_BAND_MIN (0.3)
+    const HI: f64 = -2.0; // → SCORE_BAND_MIN + SCORE_BAND_WIDTH (0.9)
     let t = ((avg_logprob - LO) / (HI - LO)).clamp(0.0, 1.0);
-    0.3 + t * 0.6
+    SCORE_BAND_MIN + t * SCORE_BAND_WIDTH
 }
 
 impl HttpLlamaScorer {
@@ -189,7 +197,7 @@ impl HttpLlamaScorer {
         let url = format!("{}/health", endpoint);
         match health_agent.get(&url).call() {
             Ok(resp) => {
-                if resp.status() == 200 {
+                if resp.status() == ureq::http::StatusCode::OK {
                     info!("HttpLlamaScorer: connected to {}", endpoint);
                 } else {
                     warn!(
@@ -261,10 +269,10 @@ impl HttpLlamaScorer {
         // the scorer re-probe after `WARNED_COOLDOWN` so a transient 503
         // no longer disables scoring for the process lifetime.
         if self.cooldown_active() {
-            return 0.5;
+            return NEUTRAL_SCORE;
         }
         if candidate.is_empty() {
-            return 0.5;
+            return NEUTRAL_SCORE;
         }
         // A candidate carrying a control byte (leaked via dictionary import
         // of user-supplied entries) has no semantic signal to score, and
@@ -274,7 +282,7 @@ impl HttpLlamaScorer {
             debug!(
                 "HttpLlamaScorer: candidate contains control char, staying neutral"
             );
-            return 0.5;
+            return NEUTRAL_SCORE;
         }
 
         let url = format!("{}/completion", self.endpoint);
@@ -284,7 +292,9 @@ impl HttpLlamaScorer {
         // longer surfaces (「取り組みたいと思います」etc.); 256 keeps every
         // realistic reranker candidate inside the budget while still bounding
         // a runaway server.
-        let n_predict = (candidate.chars().count() as u32 * 3 + 4).min(256);
+        let n_predict = (candidate.chars().count() as u32 * PREDICT_TOKENS_PER_CHAR
+            + PREDICT_TOKENS_SLACK)
+            .min(PREDICT_TOKENS_MAX);
 
         let req = CompletionRequest {
             prompt: context.to_string(),
@@ -303,7 +313,7 @@ impl HttpLlamaScorer {
                 } else {
                     debug!("HttpLlamaScorer: completion request failed: {}", e);
                 }
-                return 0.5;
+                return NEUTRAL_SCORE;
             }
         };
 
@@ -320,7 +330,7 @@ impl HttpLlamaScorer {
                 } else {
                     debug!("HttpLlamaScorer: failed to parse response: {}", e);
                 }
-                return 0.5;
+                return NEUTRAL_SCORE;
             }
         };
 
@@ -349,7 +359,7 @@ impl HttpLlamaScorer {
                     "HttpLlamaScorer: response carried no per-token probs; halting rerank",
                 );
             }
-            return 0.5;
+            return NEUTRAL_SCORE;
         }
 
         let avg = content.iter().sum::<f64>() / content.len() as f64;
