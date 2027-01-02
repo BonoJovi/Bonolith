@@ -277,163 +277,163 @@ pub fn dispatch_key(
     let keyval = normalise_keypad(event.keyval);
     let has_shift = event.has_shift();
 
-    // Shift+Space → full-width space (Mozc / Google IME / ATOK
-    // convention). Always inserts a full-width `　` directly, even at
-    // an empty preedit (no conversion is triggered). If a conversion
-    // is active, the current text is committed first — same pattern
-    // as a printable char during conversion.
     if keyval == KEY_SPACE && has_shift {
-        let commit = if *converting {
-            let text = engine.commit_conversion();
-            *converting = false;
-            text
-        } else {
-            None
-        };
-        engine.append_raw("\u{3000}");
-        return KeyOutcome {
-            consumed: true,
-            commit,
-            display: DisplayUpdate::Preedit(engine.preedit()),
-            ..KeyOutcome::default()
-        };
+        return fullwidth_space_key(engine, converting);
     }
-
-    // Tab while a preedit / conversion is active → commit current text
-    // and consume the key. Focus does NOT move — matches the standard
-    // Japanese IME convention (Mozc / Google IME / ATOK). When nothing
-    // is composing we return passthrough so Tab still navigates focus.
     if keyval == KEY_TAB {
-        if *converting {
-            if let Some(text) = engine.commit_conversion() {
-                *converting = false;
-                // Same as KEY_RETURN: keep the preedit visible when a
-                // Space-path pending buffer ("m") is still live so IBus
-                // doesn't leave it as an invisible ghost (bug [27]).
-                let preedit = engine.preedit();
-                return KeyOutcome {
-                    consumed: true,
-                    commit: Some(text),
-                    display: if preedit.is_empty() {
-                        DisplayUpdate::Cleared
-                    } else {
-                        DisplayUpdate::Preedit(preedit)
-                    },
-                    ..KeyOutcome::default()
-                };
-            }
-            *converting = false;
-            return KeyOutcome::cleared();
-        }
-        let preedit = engine.preedit();
-        if preedit.is_empty() {
-            return KeyOutcome::default();
-        }
-        engine.commit(&preedit);
-        return KeyOutcome::commit(preedit);
+        return tab_key(engine, converting);
     }
-
-    // F6 → hiragana form (in-conversion swap, or start-then-swap).
-    if keyval == KEY_F6 {
-        return kana_form_key(engine, converting, KanaForm::Hiragana);
-    }
-    // F7/F8/F9/F10 → other kana / romaji forms.
+    // F6-F10 → hiragana / katakana / romaji forms (in-conversion swap, or
+    // start-then-swap).
     if let Some(form) = fkey_to_form(keyval) {
         return kana_form_key(engine, converting, form);
     }
-
-    // Conversion-mode key handling. Recognised navigation / commit keys
-    // return `Some(outcome)`; unrecognised keys fall through to the
-    // "commit conversion, then process the new char" path below.
     if *converting {
-        if let Some(outcome) = conversion_key(engine, converting, keyval, has_shift) {
-            return outcome;
-        }
-        if let Some(ch) = printable_char(keyval) {
-            // Commit the pending conversion, then feed the new char.
-            let commit = engine.commit_conversion();
-            *converting = false;
-            let display = process_char(engine, ch);
-            return KeyOutcome {
-                consumed: true,
-                commit,
-                display,
-                ..KeyOutcome::default()
-            };
-        }
-        // Non-printable key we don't recognise while converting: silently
-        // consume so a stray Home / End / F11 doesn't leak to the app.
-        return KeyOutcome::consumed_noop();
+        return converting_key(engine, converting, keyval, has_shift);
     }
+    match keyval {
+        KEY_SPACE => space_key(engine, converting),
+        // Enter → commit preedit as-is (hiragana / raw preedit).
+        KEY_RETURN => commit_preedit_key(engine),
+        KEY_ESCAPE => escape_key(engine, converting),
+        // Backspace → delete last preedit char; passthrough if nothing to
+        // delete (so the app's own Backspace still fires).
+        KEY_BACKSPACE => {
+            if engine.delete_last() {
+                KeyOutcome::preedit_or_cleared(engine.preedit())
+            } else {
+                KeyOutcome::default()
+            }
+        }
+        // Arrow / Page keys → consume if a preedit is being built
+        // (otherwise Shift+Arrow could inject stray chars during
+        // composition), pass through if nothing is composing.
+        KEY_LEFT | KEY_RIGHT | KEY_UP | KEY_DOWN | KEY_PAGE_UP | KEY_PAGE_DOWN => {
+            consume_while_composing(engine)
+        }
+        _ => composing_key(engine, keyval),
+    }
+}
 
-    // Space → start conversion (and schedule a rerank-refresh poll so the
-    // background LLM pass surfaces without another keystroke).
-    if keyval == KEY_SPACE {
-        if engine.start_conversion().is_some() {
-            *converting = true;
-            return KeyOutcome {
-                consumed: true,
-                display: DisplayUpdate::Conversion,
-                schedule_rerank_refresh: true,
-                ..KeyOutcome::default()
-            };
-        }
-        // start_conversion declined but a preedit is being built
-        // (buffer holds a partial syllable like "k" / "ky"). Consume
-        // Space silently so it does not leak to the app while the
-        // user's next keystroke completes the kana. Only pass through
-        // when truly nothing is pending.
-        if !engine.preedit().is_empty() {
-            return KeyOutcome::consumed_noop();
-        }
+/// Shift+Space → full-width space (Mozc / Google IME / ATOK convention).
+/// Always inserts a full-width `　` directly, even at an empty preedit (no
+/// conversion is triggered). If a conversion is active, the current text is
+/// committed first — same pattern as a printable char during conversion.
+fn fullwidth_space_key(engine: &mut ConversionEngine, converting: &mut bool) -> KeyOutcome {
+    let commit = if *converting {
+        let text = engine.commit_conversion();
+        *converting = false;
+        text
+    } else {
+        None
+    };
+    engine.append_raw("\u{3000}");
+    KeyOutcome {
+        consumed: true,
+        commit,
+        display: DisplayUpdate::Preedit(engine.preedit()),
+        ..KeyOutcome::default()
+    }
+}
+
+/// Tab while a preedit / conversion is active → commit current text and
+/// consume the key. Focus does NOT move — matches the standard Japanese IME
+/// convention (Mozc / Google IME / ATOK). When nothing is composing we
+/// return passthrough so Tab still navigates focus.
+fn tab_key(engine: &mut ConversionEngine, converting: &mut bool) -> KeyOutcome {
+    if !*converting {
+        return commit_preedit_key(engine);
+    }
+    *converting = false;
+    let Some(text) = engine.commit_conversion() else {
+        return KeyOutcome::cleared();
+    };
+    // Same as KEY_RETURN: keep the preedit visible when a Space-path
+    // pending buffer ("m") is still live so IBus doesn't leave it as an
+    // invisible ghost (bug [27]).
+    KeyOutcome {
+        commit: Some(text),
+        ..KeyOutcome::preedit_or_cleared(engine.preedit())
+    }
+}
+
+/// Commit the preedit as typed; passthrough when there is none.
+fn commit_preedit_key(engine: &mut ConversionEngine) -> KeyOutcome {
+    let preedit = engine.preedit();
+    if preedit.is_empty() {
         return KeyOutcome::default();
     }
+    engine.commit(&preedit);
+    KeyOutcome::commit(preedit)
+}
 
-    // Enter → commit preedit as-is (hiragana / raw preedit).
-    if keyval == KEY_RETURN {
-        let preedit = engine.preedit();
-        if preedit.is_empty() {
-            return KeyOutcome::default();
-        }
-        engine.commit(&preedit);
-        return KeyOutcome::commit(preedit);
+/// A key while converting. Recognised navigation / commit keys are handled
+/// by `conversion_key`; a printable char commits the conversion and starts
+/// new input.
+fn converting_key(
+    engine: &mut ConversionEngine,
+    converting: &mut bool,
+    keyval: u32,
+    has_shift: bool,
+) -> KeyOutcome {
+    if let Some(outcome) = conversion_key(engine, converting, keyval, has_shift) {
+        return outcome;
     }
-
-    // Escape → cancel input, but only consume if there is something to
-    // cancel. Otherwise vim's mode exit and dialog Escapes would be
-    // swallowed while the IME is on but idle.
-    if keyval == KEY_ESCAPE {
-        if *converting || !engine.preedit().is_empty() {
-            engine.discard_input();
-            *converting = false;
-            return KeyOutcome::cleared();
-        }
-        return KeyOutcome::default();
-    }
-
-    // Backspace → delete last preedit char; passthrough if nothing to
-    // delete (so the app's own Backspace still fires).
-    if keyval == KEY_BACKSPACE {
-        if !engine.delete_last() {
-            return KeyOutcome::default();
-        }
-        return KeyOutcome::preedit_or_cleared(engine.preedit());
-    }
-
-    // Arrow / Page keys → consume if a preedit is being built (otherwise
-    // Shift+Arrow could inject stray chars during composition), pass
-    // through if nothing is composing.
-    if matches!(
-        keyval,
-        KEY_LEFT | KEY_RIGHT | KEY_UP | KEY_DOWN | KEY_PAGE_UP | KEY_PAGE_DOWN
-    ) {
+    if let Some(ch) = printable_char(keyval) {
+        // Commit the pending conversion, then feed the new char.
+        let commit = engine.commit_conversion();
+        *converting = false;
+        let display = process_char(engine, ch);
         return KeyOutcome {
-            consumed: !engine.preedit().is_empty(),
+            consumed: true,
+            commit,
+            display,
             ..KeyOutcome::default()
         };
     }
+    // Non-printable key we don't recognise while converting: silently
+    // consume so a stray Home / End / F11 doesn't leak to the app.
+    KeyOutcome::consumed_noop()
+}
 
-    // Printable ASCII → fullwidth symbol or romaji buildup.
+/// Space → start conversion (and schedule a rerank-refresh poll so the
+/// background LLM pass surfaces without another keystroke).
+fn space_key(engine: &mut ConversionEngine, converting: &mut bool) -> KeyOutcome {
+    if engine.start_conversion().is_some() {
+        *converting = true;
+        return KeyOutcome {
+            consumed: true,
+            display: DisplayUpdate::Conversion,
+            schedule_rerank_refresh: true,
+            ..KeyOutcome::default()
+        };
+    }
+    // start_conversion declined but a preedit is being built (buffer holds
+    // a partial syllable like "k" / "ky"). Consume Space silently so it does
+    // not leak to the app while the user's next keystroke completes the
+    // kana. Only pass through when truly nothing is pending.
+    if !engine.preedit().is_empty() {
+        return KeyOutcome::consumed_noop();
+    }
+    KeyOutcome::default()
+}
+
+/// Escape → cancel input, but only consume if there is something to cancel.
+/// Otherwise vim's mode exit and dialog Escapes would be swallowed while the
+/// IME is on but idle.
+fn escape_key(engine: &mut ConversionEngine, converting: &mut bool) -> KeyOutcome {
+    if *converting || !engine.preedit().is_empty() {
+        engine.discard_input();
+        *converting = false;
+        return KeyOutcome::cleared();
+    }
+    KeyOutcome::default()
+}
+
+/// Printable ASCII → fullwidth symbol or romaji buildup. Any other key is
+/// consumed while a preedit is active so a random F11 / PrintScreen doesn't
+/// corrupt the composition, and passes through when nothing is composing.
+fn composing_key(engine: &mut ConversionEngine, keyval: u32) -> KeyOutcome {
     if let Some(ch) = printable_char(keyval) {
         let display = process_char(engine, ch);
         if !matches!(display, DisplayUpdate::Unchanged) {
@@ -444,10 +444,11 @@ pub fn dispatch_key(
             };
         }
     }
+    consume_while_composing(engine)
+}
 
-    // Last resort: consume any other key while a preedit is active so a
-    // random F11 / PrintScreen doesn't corrupt the composition. Passes
-    // through when nothing is composing.
+/// Consume the key only while a preedit is being built.
+fn consume_while_composing(engine: &ConversionEngine) -> KeyOutcome {
     KeyOutcome {
         consumed: !engine.preedit().is_empty(),
         ..KeyOutcome::default()
@@ -491,6 +492,7 @@ fn normalise_keypad(keyval: u32) -> u32 {
 
 fn fkey_to_form(keyval: u32) -> Option<KanaForm> {
     match keyval {
+        KEY_F6 => Some(KanaForm::Hiragana),
         KEY_F7 => Some(KanaForm::Katakana),
         KEY_F8 => Some(KanaForm::HalfwidthKatakana),
         KEY_F9 => Some(KanaForm::FullwidthRomaji),
