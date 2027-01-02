@@ -420,10 +420,10 @@ fn evaluate_top1_accuracy() {
     // regress. `partial`/`no` lean on the real LLM and are measured in the live
     // layer, so they are informational here.
     let yes = card.bucket("yes");
-    // Baseline 2026-06-21: yes=7/13 (53.8%). Floor just below it, so any
-    // single-case regression in the solvable bucket (→ 6/13 = 46.2%) trips CI.
+    // Baseline 2027-01-02: yes=27/33 (81.8%). Floor just below it, so any
+    // single-case regression in the solvable bucket (→ 26/33 = 78.8%) trips CI.
     // Raise as dictionary/POS quality improves.
-    const YES_GATE_PCT: f64 = 53.0;
+    const YES_GATE_PCT: f64 = 80.0;
     let yes_pct = pct(yes.exact, yes.total);
     eprintln!(
         "\nGate: pos_solvable=yes top-1 = {:.1}% (floor {:.1}%)",
