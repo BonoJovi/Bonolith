@@ -1932,88 +1932,8 @@ impl ConversionEngine {
         let mut chosen_idx = heuristic_best;
         if heuristic_best != 0 {
             // Try LLM scoring on the top 2 candidates for final decision.
-            // Both calls must produce a real signal — the LlmScorer
-            // is_available contract flips false the moment a request
-            // fails, and comparing a real score against the neutral 0.5
-            // fallback would let one transient HTTP error tip the
-            // segmentation choice arbitrarily (Devin PR #6 7th round #2).
-            if let Ok(llm) = self.shared.llm.try_lock() {
-                // Total wall-clock budget for the two blocking HTTP
-                // scoring calls. `http_scorer::SCORE_GLOBAL_TIMEOUT`
-                // caps each individual request at 1.5 s, so before
-                // this deadline the tiebreak could stack up to ~3 s on
-                // Space when llama-server was warm-but-slow (cold KV,
-                // GPU driver swap) — Space blocks the frontend main
-                // loop (bug [3] in Fable-5 review 2026-08-31). 250 ms
-                // keeps the happy path (~50–100 ms per call) intact
-                // while dropping the pathological case to at most one
-                // stalled call plus a skip, not two stalled calls.
-                //
-                // This is a soft cap (Devin PR #7 [D4]): the per-call
-                // 1.5 s HTTP ceiling still applies to any request
-                // already in flight when the budget elapses, so the
-                // absolute worst case is ~1.5 s in the frontend key
-                // path (one stalled call, then skip). A hard cap
-                // requires plumbing the deadline into HttpLlamaScorer,
-                // which needs a trait signature change we defer here.
-                let deadline = Instant::now() + SEGMENTATION_TIEBREAK_BUDGET;
-                // Acquire two real scores or nothing — a partial reading
-                // would compare a real logprob against the neutral 0.5
-                // fallback and pick the wrong segmentation from a
-                // transient HTTP hiccup. Collapsed into a single closure
-                // so the acquire-score-check-score-check flow reads as
-                // a linear pipeline (Fable-5 bug_005).
-                let scores = (|| {
-                    // Guard against a caller that entered the tiebreak
-                    // late (e.g. a slow lock acquisition), so we skip
-                    // before ever sending the first request when there
-                    // is already no budget left (Devin PR #7 [D4]).
-                    if !llm.is_scorer_available() || Instant::now() >= deadline {
-                        return None;
-                    }
-                    let base = Self::score_segmentation_llm(&alternatives[0], &llm);
-                    if !llm.is_scorer_available() {
-                        return None;
-                    }
-                    // If the first call already blew the budget, fall
-                    // back to heuristic instead of stacking a second
-                    // blocking call on top (bug [3]).
-                    if Instant::now() >= deadline {
-                        log::debug!(
-                            "Segmentation filter: tiebreak budget exhausted after first call; \
-                             using heuristic best"
-                        );
-                        return None;
-                    }
-                    let best =
-                        Self::score_segmentation_llm(&alternatives[heuristic_best], &llm);
-                    if !llm.is_scorer_available() {
-                        return None;
-                    }
-                    Some((base, best))
-                })();
-                if let Some((base_llm, best_llm)) = scores {
-                    log::debug!(
-                        "Segmentation filter LLM: base={:.3} '{}' vs best={:.3} '{}'",
-                        base_llm,
-                        Self::compose_top_candidates(&alternatives[0]),
-                        best_llm,
-                        Self::compose_top_candidates(&alternatives[heuristic_best]),
-                    );
-                    // Use LLM result only if it strongly disagrees
-                    // (base scores much higher)
-                    if base_llm > best_llm + SEGMENTATION_LLM_OVERRIDE_MARGIN {
-                        log::info!(
-                            "Segmentation filter: LLM overrode heuristic, keeping base"
-                        );
-                        chosen_idx = 0;
-                    }
-                } else {
-                    log::debug!(
-                        "Segmentation filter: scorer unavailable at some step; \
-                         dropping LLM tiebreak"
-                    );
-                }
+            if self.llm_prefers_base(&alternatives, heuristic_best) {
+                chosen_idx = 0;
             }
             if chosen_idx != 0 {
                 log::info!(
@@ -2042,6 +1962,96 @@ impl ConversionEngine {
             .nth(chosen_idx)
             .expect("chosen_idx is always a valid alternatives position");
         (chosen, heuristic_only)
+    }
+
+    /// LLM tiebreak between the DP's own segmentation (`alternatives[0]`)
+    /// and the heuristic's pick. True only when the LLM scores the DP's
+    /// layout clearly higher. Both calls must produce a real signal — the
+    /// LlmScorer is_available contract flips false the moment a request
+    /// fails, and comparing a real score against the neutral 0.5 fallback
+    /// would let one transient HTTP error tip the segmentation choice
+    /// arbitrarily (Devin PR #6 7th round #2). Skipped (false) when the
+    /// LLM lock is busy.
+    fn llm_prefers_base(&self, alternatives: &[Vec<Segment>], heuristic_best: usize) -> bool {
+        if let Ok(llm) = self.shared.llm.try_lock() {
+            // Total wall-clock budget for the two blocking HTTP
+            // scoring calls. `http_scorer::SCORE_GLOBAL_TIMEOUT`
+            // caps each individual request at 1.5 s, so before
+            // this deadline the tiebreak could stack up to ~3 s on
+            // Space when llama-server was warm-but-slow (cold KV,
+            // GPU driver swap) — Space blocks the frontend main
+            // loop (bug [3] in Fable-5 review 2026-08-31). 250 ms
+            // keeps the happy path (~50–100 ms per call) intact
+            // while dropping the pathological case to at most one
+            // stalled call plus a skip, not two stalled calls.
+            //
+            // This is a soft cap (Devin PR #7 [D4]): the per-call
+            // 1.5 s HTTP ceiling still applies to any request
+            // already in flight when the budget elapses, so the
+            // absolute worst case is ~1.5 s in the frontend key
+            // path (one stalled call, then skip). A hard cap
+            // requires plumbing the deadline into HttpLlamaScorer,
+            // which needs a trait signature change we defer here.
+            let deadline = Instant::now() + SEGMENTATION_TIEBREAK_BUDGET;
+            // Acquire two real scores or nothing — a partial reading
+            // would compare a real logprob against the neutral 0.5
+            // fallback and pick the wrong segmentation from a
+            // transient HTTP hiccup. Collapsed into a single closure
+            // so the acquire-score-check-score-check flow reads as
+            // a linear pipeline (Fable-5 bug_005).
+            let scores = (|| {
+                // Guard against a caller that entered the tiebreak
+                // late (e.g. a slow lock acquisition), so we skip
+                // before ever sending the first request when there
+                // is already no budget left (Devin PR #7 [D4]).
+                if !llm.is_scorer_available() || Instant::now() >= deadline {
+                    return None;
+                }
+                let base = Self::score_segmentation_llm(&alternatives[0], &llm);
+                if !llm.is_scorer_available() {
+                    return None;
+                }
+                // If the first call already blew the budget, fall
+                // back to heuristic instead of stacking a second
+                // blocking call on top (bug [3]).
+                if Instant::now() >= deadline {
+                    log::debug!(
+                        "Segmentation filter: tiebreak budget exhausted after first call; \
+                         using heuristic best"
+                    );
+                    return None;
+                }
+                let best =
+                    Self::score_segmentation_llm(&alternatives[heuristic_best], &llm);
+                if !llm.is_scorer_available() {
+                    return None;
+                }
+                Some((base, best))
+            })();
+            if let Some((base_llm, best_llm)) = scores {
+                log::debug!(
+                    "Segmentation filter LLM: base={:.3} '{}' vs best={:.3} '{}'",
+                    base_llm,
+                    Self::compose_top_candidates(&alternatives[0]),
+                    best_llm,
+                    Self::compose_top_candidates(&alternatives[heuristic_best]),
+                );
+                // Use LLM result only if it strongly disagrees
+                // (base scores much higher)
+                if base_llm > best_llm + SEGMENTATION_LLM_OVERRIDE_MARGIN {
+                    log::info!(
+                        "Segmentation filter: LLM overrode heuristic, keeping base"
+                    );
+                    return true;
+                }
+            } else {
+                log::debug!(
+                    "Segmentation filter: scorer unavailable at some step; \
+                     dropping LLM tiebreak"
+                );
+            }
+        }
+        false
     }
 
     /// Generate alternative segmentations by merging adjacent segment pairs.
