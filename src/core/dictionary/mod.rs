@@ -152,6 +152,7 @@ const PRIORITY_OVERRIDES: &[(&str, &str, u32)] = &[
     ("ひと", "人", 4100), // was 2882, below 匪徒/費途 3982 (rare "bandit"/"expense")
     ("こと", "事", 4700), // was 1188, buried under 古都 4603/糊塗/殊/琴 (ancient capital etc.)
     ("じしょ", "辞書", 4700), // was 4465, below 字書 4594 (rare/archaic "character dictionary")
+    ("じゅんび", "準備", 5300), // was 4592, below 純美/醇美 5185 (literary "pure beauty")
     // つぎは: two stacked homophone problems. The 3-char Noun 継歯/継端 (4378, an
     // archaic dental-prosthesis term) wins as one word over つぎ+は, and even when
     // split, 継ぎ (3957) outranks 次 (3508). Raise 次 above 継ぎ AND demote the rare
@@ -320,6 +321,13 @@ const SAHEN_SURU_ENTRIES: &[(&str, u32)] = &[
     ("したら", 9000),
     ("しても", 9000),
     ("してる", 8500),
+    // Desiderative: load_verb_desiderative_forms only derives 〜たい from
+    // kanji verbs, so hiragana する had none and 勉強したい lost したい to
+    // the Noun 四諦 (4614) via した+い.
+    ("したい", 9000),
+    ("したくない", 9000),
+    ("したかった", 9000),
+    ("したくて", 9000),
 ];
 
 /// Readings that, as a Verb directly after a Noun, are the サ変 する
@@ -3456,6 +3464,18 @@ mod tests {
     }
 
     #[test]
+    fn sahen_desiderative_stays_a_verbal_complex() {
+        // 〜したい was missing for hiragana する, so した+い merged back into
+        // the Noun 四諦 (勉強四諦). The DP must keep したい as the サ変 form.
+        let dict = Dictionary::new();
+        let segs = dict.segment("べんきょうしたい");
+        let readings: Vec<&str> = segs.iter().map(|s| s.reading.as_str()).collect();
+        assert_eq!(readings, vec!["べんきょう", "したい"]);
+        assert_eq!(segs[1].candidates[0].surface, "したい");
+        assert_eq!(dict.lookup("したい")[0].surface, "したい");
+    }
+
+    #[test]
     fn priority_overrides_promote_everyday_words() {
         let dict = Dictionary::new();
         // Each buried everyday word must now top its homophone group; the
@@ -3473,6 +3493,7 @@ mod tests {
             ("じしょ", "辞書"), // beats 字書/自署/地所
             ("どうさ", "動作"), // beats 同左
             ("しよう", "使用"), // beats 至要 (archaic literary compound)
+            ("じゅんび", "準備"), // beats 純美/醇美 (literary)
             // verbs
             ("みる", "見る"),     // beats 海松/水松
             ("いのる", "祈る"),   // beats 祷る
