@@ -17,6 +17,6 @@
     "notes": { "type": "string" },
     "date_collected": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
     "bonolith_version": { "type": "string" },
-    "source": { "enum": ["generated", "user_reported", "captured"] }
+    "source": { "enum": ["generated", "user_reported", "captured", "regression", "user_dict"] }
   }
 }
